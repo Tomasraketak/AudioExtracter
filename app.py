@@ -52,6 +52,24 @@ from reels_engine import (
     render_style_preview_image,
     render_reels_video_overlay,
 )
+from vision_engine import (
+    BACKEND_HF_LOCAL,
+    BACKEND_OPENAI_SERVER,
+    PROMPT_MODE_AI_EDITING,
+    PROMPT_MODE_CAPRL_OFFICIAL,
+    PROMPT_MODE_BROLL_FAST,
+    VISION_MODEL_CATALOG,
+    VideoVisualAnalyzer,
+    check_local_vlm_dependencies,
+    resolve_vision_model_id,
+    collect_videos_from_folder,
+    video_log_to_markdown,
+    video_log_to_srt,
+    video_log_to_edl_markers,
+    save_video_visual_log,
+    save_batch_master_index,
+    format_tc_mmss,
+)
 
 # Nastavení vzhledu
 ctk.set_appearance_mode("Dark")
@@ -76,6 +94,23 @@ KARAOKE_MODE_OPTIONS = [
     "Karaoke: Barva + Pop zvětšení aktivního slova",
     "Postupné odkrývání slov (Word-by-word build)",
     "Celý blok najednou (Bez karaoke)",
+]
+
+VISION_BACKEND_OPTIONS = [
+    "🤗 Lokální GPU (PyTorch / HuggingFace — CapRL-Video-4B & Qwen3-VL)",
+    "🖥️ Lokální API Server (Bionic Studio / LM Studio / Ollama / vLLM)",
+]
+
+VISION_SOURCE_OPTIONS = [
+    "Aktuálně vybrané video (vlevo)",
+    "Všechna videa ve frontě (vlevo)",
+    "Celá složka videí (dávkové zpracování)",
+]
+
+VISION_PROMPT_MODE_OPTIONS = [
+    "🎬 AI Video Editing Log (Detailní záběry, kamera, objekty, OCR)",
+    "🔬 CapRL-Video-4B Oficiální Dense Prompt (Max. přesnost času)",
+    "⚡ Rychlý B-roll Index (Kompaktní třídění velkých složek)",
 ]
 
 
@@ -133,17 +168,27 @@ class BionicMediaStudioApp(BaseWindow):
         self.reels_highlight_hex: str = "#FFE600"
         self.reels_outline_hex: str = "#000000"
 
+        # Stav pro Vizuální AI Log (Qwen3-VL & CapRL-Video-4B)
+        self.visual_analyzer = VideoVisualAnalyzer()
+        self.visual_results: list[dict] = []
+        self.visual_folder_path: str = ""
+
         self._load_settings()
         self._build_ui()
         self._setup_drag_and_drop()
         self.protocol("WM_DELETE_WINDOW", self._on_closing)
 
-        # Automatický test Bionic Studio připojení a detekce hardwaru na pozadí
+        # Automatický test Bionic Studio připojení, detekce hardwaru a Vision AI backendu na pozadí
         threading.Thread(target=self._refresh_bionic_status_bg, daemon=True).start()
         threading.Thread(target=self._refresh_hardware_badge_bg, daemon=True).start()
+        threading.Thread(target=self._refresh_vision_status_bg, daemon=True).start()
 
     def _on_closing(self):
         self._save_settings()
+        try:
+            self.visual_analyzer.unload_local_model()
+        except Exception:
+            pass
         self.destroy()
 
     def _refresh_hardware_badge_bg(self):
@@ -248,6 +293,25 @@ class BionicMediaStudioApp(BaseWindow):
             "reels_export_mode": "DaVinci Resolve Overlay: Průhledné .MOV (ProRes 4444 Alpha — nejlepší pro DaVinci V2)",
             "reels_burn_crop": False,
             "custom_presets": {},
+            # Uložená nastavení Vizuálního AI Logu (Qwen3-VL & CapRL-Video-4B)
+            "vision_source": VISION_SOURCE_OPTIONS[0],
+            "vision_folder_path": "",
+            "vision_folder_recursive": True,
+            "vision_skip_existing": True,
+            "vision_backend": VISION_BACKEND_OPTIONS[0],
+            "vision_hf_model": list(VISION_MODEL_CATALOG.keys())[0],
+            "vision_custom_model": "",
+            "vision_api_url": detected_url,
+            "vision_api_model": "Auto (Qwen3-VL / CapRL)",
+            "vision_precision": "Auto BF16 (RTX 5060 Ti 16GB — Doporučeno)",
+            "vision_prompt_mode": VISION_PROMPT_MODE_OPTIONS[0],
+            "vision_lang": "Čeština (cs)",
+            "vision_fps": "1.0 fps (Doporučeno — přesnost 1 s)",
+            "vision_window": "45 s (Doporučeno — celý B-roll najednou)",
+            "vision_res": "560 px (Vyvážené — Doporučeno)",
+            "vision_detect_cuts": True,
+            "vision_include_audio": False,
+            "vision_auto_save": True,
         }
         if os.path.exists(SETTINGS_FILE):
             try:
@@ -263,6 +327,7 @@ class BionicMediaStudioApp(BaseWindow):
             except Exception:
                 pass
         self.output_dir = self.settings.get("output_dir", "")
+        self.visual_folder_path = self.settings.get("vision_folder_path", "")
         self.reels_primary_hex = self.settings.get("reels_primary_hex", "#FFFFFF")
         self.reels_highlight_hex = self.settings.get("reels_highlight_hex", "#FFE600")
         self.reels_outline_hex = self.settings.get("reels_outline_hex", "#000000")
@@ -306,6 +371,26 @@ class BionicMediaStudioApp(BaseWindow):
             self.settings["reels_export_mode"] = self.combo_reels_export_mode.get()
             self.settings["reels_burn_crop"] = bool(self.chk_reels_burn_crop.get())
 
+            # Uložit nastavení Vizuálního AI Logu (Qwen3-VL & CapRL-Video-4B)
+            self.settings["vision_source"] = self.combo_vision_source.get()
+            self.settings["vision_folder_path"] = self.entry_vision_folder.get().strip()
+            self.settings["vision_folder_recursive"] = bool(self.chk_vision_recursive.get())
+            self.settings["vision_skip_existing"] = bool(self.chk_vision_skip_existing.get())
+            self.settings["vision_backend"] = self.combo_vision_backend.get()
+            self.settings["vision_hf_model"] = self.combo_vision_hf_model.get()
+            self.settings["vision_custom_model"] = self.entry_vision_custom_model.get().strip()
+            self.settings["vision_api_url"] = self.entry_vision_api_url.get().strip()
+            self.settings["vision_api_model"] = self.combo_vision_api_model.get()
+            self.settings["vision_precision"] = self.combo_vision_precision.get()
+            self.settings["vision_prompt_mode"] = self.combo_vision_mode.get()
+            self.settings["vision_lang"] = self.combo_vision_lang.get()
+            self.settings["vision_fps"] = self.combo_vision_fps.get()
+            self.settings["vision_window"] = self.combo_vision_window.get()
+            self.settings["vision_res"] = self.combo_vision_res.get()
+            self.settings["vision_detect_cuts"] = bool(self.chk_vision_cuts.get())
+            self.settings["vision_include_audio"] = bool(self.chk_vision_audio.get())
+            self.settings["vision_auto_save"] = bool(self.chk_vision_autosave.get())
+
             with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
                 json.dump(self.settings, f, indent=2, ensure_ascii=False)
         except Exception:
@@ -330,7 +415,7 @@ class BionicMediaStudioApp(BaseWindow):
 
         sub_lbl = ctk.CTkLabel(
             header,
-            text="Extrakce audia • Konverze Audio/Video • Reels Titulky & DaVinci ProRes Alpha • Whisper Turbo + Gemma 4",
+            text="Audio/Video Suite • Reels ProRes Alpha • Whisper Turbo + Gemma 4 • 👁️ Vizuální AI Log (CapRL-Video-4B & Qwen3-VL)",
             font=ctk.CTkFont(size=12),
             text_color=("gray30", "gray70"),
         )
@@ -462,6 +547,7 @@ class BionicMediaStudioApp(BaseWindow):
         self.tab_video = self.tabview.add("🎬 Konverze Videa (MP4 ⇄ MOV)")
         self.tab_yt = self.tabview.add("📥 YouTube Stahovač (MP4 / MOV)")
         self.tab_reels = self.tabview.add("🔥 Reels Titulky & Overlay (DaVinci)")
+        self.tab_vision = self.tabview.add("👁️ Vizuální Log (AI Editing)")
         self.tab_ai = self.tabview.add("🤖 AI Přepis & Bionic Studio")
         self.tab_help = self.tabview.add("📖 Návod & Nastavení")
 
@@ -469,6 +555,7 @@ class BionicMediaStudioApp(BaseWindow):
         self._build_tab_video()
         self._build_tab_youtube()
         self._build_tab_reels()
+        self._build_tab_vision()
         self._build_tab_ai()
         self._build_tab_help()
 
@@ -1501,6 +1588,491 @@ class BionicMediaStudioApp(BaseWindow):
         self._update_reels_preview()
 
     # ------------------------------------------------------------------
+    # ZÁLOŽKA 2.9: VIZUÁLNÍ LOG VIDEA (QWEN3-VL / CAPRL-VIDEO-4B — AI EDITING)
+    # ------------------------------------------------------------------
+    def _build_tab_vision(self):
+        tab = self.tab_vision
+        tab.grid_columnconfigure(0, weight=5)
+        tab.grid_columnconfigure(1, weight=6)
+        tab.grid_rowconfigure(0, weight=1)
+
+        # ==================== LEVÝ PANEL: KONFIGURACE LOKÁLNÍHO VLM & SLOŽKY ====================
+        left_col = ctk.CTkFrame(tab, corner_radius=10)
+        left_col.grid(row=0, column=0, padx=(8, 5), pady=6, sticky="nsew")
+        left_col.grid_columnconfigure(0, weight=1)
+        left_col.grid_rowconfigure(0, weight=1)
+
+        cfg_scroll = ctk.CTkScrollableFrame(left_col, corner_radius=8)
+        cfg_scroll.grid(row=0, column=0, padx=8, pady=(8, 4), sticky="nsew")
+        cfg_scroll.grid_columnconfigure(0, weight=1)
+
+        # --- Sekce 1: Zdroj videa / složky ---
+        src_box = ctk.CTkFrame(cfg_scroll, corner_radius=8, fg_color=("#f1f5f9", "#1e293b"))
+        src_box.grid(row=0, column=0, padx=4, pady=(2, 6), sticky="ew")
+        src_box.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            src_box,
+            text="📁 1. Co analyzovat (jedno video, fronta nebo celá složka):",
+            font=ctk.CTkFont(size=12, weight="bold"),
+        ).grid(row=0, column=0, columnspan=2, padx=10, pady=(8, 4), sticky="w")
+
+        self.combo_vision_source = ctk.CTkOptionMenu(
+            src_box,
+            values=VISION_SOURCE_OPTIONS,
+            height=30,
+            font=ctk.CTkFont(size=11),
+        )
+        if self.settings.get("vision_source") in VISION_SOURCE_OPTIONS:
+            self.combo_vision_source.set(self.settings["vision_source"])
+        self.combo_vision_source.grid(row=1, column=0, columnspan=2, padx=10, pady=(0, 6), sticky="ew")
+
+        folder_row = ctk.CTkFrame(src_box, fg_color="transparent")
+        folder_row.grid(row=2, column=0, columnspan=2, padx=10, pady=(0, 4), sticky="ew")
+        folder_row.grid_columnconfigure(0, weight=1)
+
+        self.entry_vision_folder = ctk.CTkEntry(
+            folder_row,
+            height=28,
+            placeholder_text="Složka videí pro dávkový AI log (např. D:\\Záběry\\Projekt)...",
+            font=ctk.CTkFont(size=11),
+        )
+        if self.settings.get("vision_folder_path"):
+            self.entry_vision_folder.insert(0, self.settings["vision_folder_path"])
+        self.entry_vision_folder.grid(row=0, column=0, padx=(0, 4), sticky="ew")
+
+        ctk.CTkButton(
+            folder_row,
+            text="📁 Složka",
+            width=82,
+            height=28,
+            font=ctk.CTkFont(size=11),
+            command=self._on_pick_vision_folder,
+        ).grid(row=0, column=1)
+
+        src_opts_row = ctk.CTkFrame(src_box, fg_color="transparent")
+        src_opts_row.grid(row=3, column=0, columnspan=2, padx=10, pady=(2, 8), sticky="ew")
+
+        self.chk_vision_recursive = ctk.CTkCheckBox(
+            src_opts_row,
+            text="Včetně podsložek",
+            font=ctk.CTkFont(size=11),
+        )
+        if self.settings.get("vision_folder_recursive", True):
+            self.chk_vision_recursive.select()
+        self.chk_vision_recursive.pack(side="left", padx=(0, 12))
+
+        self.chk_vision_skip_existing = ctk.CTkCheckBox(
+            src_opts_row,
+            text="Přeskočit již hotová videa (Resume)",
+            font=ctk.CTkFont(size=11),
+        )
+        if self.settings.get("vision_skip_existing", True):
+            self.chk_vision_skip_existing.select()
+        self.chk_vision_skip_existing.pack(side="left")
+
+        # --- Sekce 2: Lokální AI Engine & Model (Qwen3-VL / CapRL-Video-4B) ---
+        mdl_box = ctk.CTkFrame(cfg_scroll, corner_radius=8, fg_color=("#f8fafc", "#1e293b"))
+        mdl_box.grid(row=1, column=0, padx=4, pady=6, sticky="ew")
+        mdl_box.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            mdl_box,
+            text="🧠 2. Lokální Vision AI Engine & Model (100 % u vás na PC):",
+            font=ctk.CTkFont(size=12, weight="bold"),
+        ).grid(row=0, column=0, padx=10, pady=(8, 4), sticky="w")
+
+        self.combo_vision_backend = ctk.CTkOptionMenu(
+            mdl_box,
+            values=VISION_BACKEND_OPTIONS,
+            height=30,
+            font=ctk.CTkFont(size=11),
+            command=self._on_vision_backend_change,
+        )
+        if self.settings.get("vision_backend") in VISION_BACKEND_OPTIONS:
+            self.combo_vision_backend.set(self.settings["vision_backend"])
+        self.combo_vision_backend.grid(row=1, column=0, padx=10, pady=(0, 6), sticky="ew")
+
+        status_row = ctk.CTkFrame(mdl_box, fg_color="transparent")
+        status_row.grid(row=2, column=0, padx=10, pady=(0, 6), sticky="ew")
+        status_row.grid_columnconfigure(0, weight=1)
+
+        self.lbl_vision_backend_status = ctk.CTkLabel(
+            status_row,
+            text="🔄 Ověřuji lokální Vision AI prostředí...",
+            font=ctk.CTkFont(size=11),
+            text_color=("gray30", "#94a3b8"),
+            anchor="w",
+            justify="left",
+            wraplength=330,
+        )
+        self.lbl_vision_backend_status.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+
+        ctk.CTkButton(
+            status_row,
+            text="🔄 Ověřit",
+            width=74,
+            height=26,
+            font=ctk.CTkFont(size=11),
+            command=lambda: threading.Thread(target=self._refresh_vision_status_bg, daemon=True).start(),
+        ).grid(row=0, column=1)
+
+        # Podpanel A: Přímý lokální HuggingFace / PyTorch CUDA GPU
+        self.vision_hf_frame = ctk.CTkFrame(mdl_box, fg_color="transparent")
+        self.vision_hf_frame.grid(row=3, column=0, padx=10, pady=(0, 8), sticky="ew")
+        self.vision_hf_frame.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            self.vision_hf_frame,
+            text="Lokální model (stáhne se 1× do models_cache/hf_vlm):",
+            font=ctk.CTkFont(size=11, weight="bold"),
+        ).grid(row=0, column=0, columnspan=2, pady=(2, 2), sticky="w")
+
+        hf_models = list(VISION_MODEL_CATALOG.keys())
+        self.combo_vision_hf_model = ctk.CTkOptionMenu(
+            self.vision_hf_frame,
+            values=hf_models,
+            height=28,
+            font=ctk.CTkFont(size=11),
+        )
+        if self.settings.get("vision_hf_model") in hf_models:
+            self.combo_vision_hf_model.set(self.settings["vision_hf_model"])
+        self.combo_vision_hf_model.grid(row=1, column=0, columnspan=2, pady=(0, 5), sticky="ew")
+
+        custom_row = ctk.CTkFrame(self.vision_hf_frame, fg_color="transparent")
+        custom_row.grid(row=2, column=0, columnspan=2, pady=(0, 5), sticky="ew")
+        custom_row.grid_columnconfigure(0, weight=1)
+
+        self.entry_vision_custom_model = ctk.CTkEntry(
+            custom_row,
+            height=26,
+            placeholder_text="Volitelné: vlastní HF repo nebo lokální složka modelu na disku...",
+            font=ctk.CTkFont(size=11),
+        )
+        if self.settings.get("vision_custom_model"):
+            self.entry_vision_custom_model.insert(0, self.settings["vision_custom_model"])
+        self.entry_vision_custom_model.grid(row=0, column=0, padx=(0, 4), sticky="ew")
+
+        ctk.CTkButton(
+            custom_row,
+            text="📂",
+            width=32,
+            height=26,
+            fg_color=("gray70", "#334155"),
+            command=self._on_pick_vision_local_model_dir,
+        ).grid(row=0, column=1)
+
+        prec_row = ctk.CTkFrame(self.vision_hf_frame, fg_color="transparent")
+        prec_row.grid(row=3, column=0, columnspan=2, pady=(0, 2), sticky="ew")
+        prec_row.grid_columnconfigure(0, weight=1)
+
+        prec_opts = [
+            "Auto BF16 (RTX 5060 Ti 16GB — Doporučeno)",
+            "4-bit NF4 (Úspora VRAM — vhodné pro 8B model)",
+            "FP16 (Starší NVIDIA GPU)",
+            "CPU (Bez GPU — pomalejší)",
+        ]
+        self.combo_vision_precision = ctk.CTkOptionMenu(
+            prec_row,
+            values=prec_opts,
+            height=26,
+            font=ctk.CTkFont(size=11),
+        )
+        if self.settings.get("vision_precision") in prec_opts:
+            self.combo_vision_precision.set(self.settings["vision_precision"])
+        self.combo_vision_precision.grid(row=0, column=0, padx=(0, 6), sticky="ew")
+
+        self.btn_vision_unload = ctk.CTkButton(
+            prec_row,
+            text="🧹 Uvolnit VRAM",
+            width=112,
+            height=26,
+            font=ctk.CTkFont(size=11),
+            fg_color=("gray70", "#475569"),
+            hover_color="#dc2626",
+            command=self._on_unload_vision_vram,
+        )
+        self.btn_vision_unload.grid(row=0, column=1)
+
+        # Podpanel B: Lokální OpenAI Vision API Server (Bionic Studio / LM Studio / Ollama / vLLM)
+        self.vision_api_frame = ctk.CTkFrame(mdl_box, fg_color="transparent")
+        self.vision_api_frame.grid(row=4, column=0, padx=10, pady=(0, 8), sticky="ew")
+        self.vision_api_frame.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(self.vision_api_frame, text="Server URL:", font=ctk.CTkFont(size=11, weight="bold")).grid(
+            row=0, column=0, padx=(0, 6), pady=3, sticky="w"
+        )
+        self.entry_vision_api_url = ctk.CTkEntry(
+            self.vision_api_frame,
+            height=26,
+            placeholder_text="http://localhost:1235/v1 (Bionic/LM Studio) nebo :8000/v1 (vLLM) nebo :11434/v1 (Ollama)",
+            font=ctk.CTkFont(size=11),
+        )
+        self.entry_vision_api_url.insert(0, self.settings.get("vision_api_url", self.settings["bionic_url"]))
+        self.entry_vision_api_url.grid(row=0, column=1, pady=3, sticky="ew")
+
+        ctk.CTkLabel(self.vision_api_frame, text="Vision Model:", font=ctk.CTkFont(size=11, weight="bold")).grid(
+            row=1, column=0, padx=(0, 6), pady=3, sticky="w"
+        )
+        self.combo_vision_api_model = ctk.CTkOptionMenu(
+            self.vision_api_frame,
+            values=[self.settings.get("vision_api_model", "Auto (Qwen3-VL / CapRL)")],
+            height=26,
+            font=ctk.CTkFont(size=11),
+        )
+        self.combo_vision_api_model.set(self.settings.get("vision_api_model", "Auto (Qwen3-VL / CapRL)"))
+        self.combo_vision_api_model.grid(row=1, column=1, pady=3, sticky="ew")
+
+        # --- Sekce 3: Parametry vizuálního rozboru pro AI Video Editing ---
+        param_box = ctk.CTkFrame(cfg_scroll, corner_radius=8, fg_color=("#f1f5f9", "#1e293b"))
+        param_box.grid(row=2, column=0, padx=4, pady=6, sticky="ew")
+        param_box.grid_columnconfigure((0, 1), weight=1)
+
+        ctk.CTkLabel(
+            param_box,
+            text="🎬 3. Nastavení rozboru pro AI Video Editing:",
+            font=ctk.CTkFont(size=12, weight="bold"),
+        ).grid(row=0, column=0, columnspan=2, padx=10, pady=(8, 4), sticky="w")
+
+        self.combo_vision_mode = ctk.CTkOptionMenu(
+            param_box,
+            values=VISION_PROMPT_MODE_OPTIONS,
+            height=28,
+            font=ctk.CTkFont(size=11),
+        )
+        if self.settings.get("vision_prompt_mode") in VISION_PROMPT_MODE_OPTIONS:
+            self.combo_vision_mode.set(self.settings["vision_prompt_mode"])
+        self.combo_vision_mode.grid(row=1, column=0, columnspan=2, padx=10, pady=(0, 6), sticky="ew")
+
+        ctk.CTkLabel(param_box, text="Jazyk popisu:", font=ctk.CTkFont(size=11, weight="bold")).grid(
+            row=2, column=0, padx=10, pady=(2, 2), sticky="w"
+        )
+        ctk.CTkLabel(param_box, text="Vzorkování snímků (FPS):", font=ctk.CTkFont(size=11, weight="bold")).grid(
+            row=2, column=1, padx=10, pady=(2, 2), sticky="w"
+        )
+
+        vlang_opts = [
+            "Čeština (cs)",
+            "Angličtina (en — max. detail u CapRL-Video-4B)",
+            "Slovenština (sk)",
+        ]
+        self.combo_vision_lang = ctk.CTkOptionMenu(param_box, values=vlang_opts, height=26, font=ctk.CTkFont(size=11))
+        if self.settings.get("vision_lang") in vlang_opts:
+            self.combo_vision_lang.set(self.settings["vision_lang"])
+        self.combo_vision_lang.grid(row=3, column=0, padx=(10, 4), pady=(0, 6), sticky="ew")
+
+        vfps_opts = [
+            "1.0 fps (Doporučeno — přesnost 1 s)",
+            "0.5 fps (Rychlé pro dlouhá videa)",
+            "2.0 fps (Vysoký detail / rychlé akce)",
+        ]
+        self.combo_vision_fps = ctk.CTkOptionMenu(param_box, values=vfps_opts, height=26, font=ctk.CTkFont(size=11))
+        if self.settings.get("vision_fps") in vfps_opts:
+            self.combo_vision_fps.set(self.settings["vision_fps"])
+        self.combo_vision_fps.grid(row=3, column=1, padx=(4, 10), pady=(0, 6), sticky="ew")
+
+        ctk.CTkLabel(param_box, text="Časové okno analýzy:", font=ctk.CTkFont(size=11, weight="bold")).grid(
+            row=4, column=0, padx=10, pady=(2, 2), sticky="w"
+        )
+        ctk.CTkLabel(param_box, text="Rozlišení snímků:", font=ctk.CTkFont(size=11, weight="bold")).grid(
+            row=4, column=1, padx=10, pady=(2, 2), sticky="w"
+        )
+
+        vwin_opts = [
+            "45 s (Doporučeno — celý B-roll najednou)",
+            "30 s (Menší nároky na VRAM)",
+            "60 s (Delší kontext scény)",
+        ]
+        self.combo_vision_window = ctk.CTkOptionMenu(param_box, values=vwin_opts, height=26, font=ctk.CTkFont(size=11))
+        if self.settings.get("vision_window") in vwin_opts:
+            self.combo_vision_window.set(self.settings["vision_window"])
+        self.combo_vision_window.grid(row=5, column=0, padx=(10, 4), pady=(0, 6), sticky="ew")
+
+        vres_opts = [
+            "560 px (Vyvážené — Doporučeno)",
+            "768 px (Ostré OCR texty na obrazovce)",
+            "448 px (Nejrychlejší)",
+        ]
+        self.combo_vision_res = ctk.CTkOptionMenu(param_box, values=vres_opts, height=26, font=ctk.CTkFont(size=11))
+        if self.settings.get("vision_res") in vres_opts:
+            self.combo_vision_res.set(self.settings["vision_res"])
+        self.combo_vision_res.grid(row=5, column=1, padx=(4, 10), pady=(0, 6), sticky="ew")
+
+        self.entry_vision_focus = ctk.CTkEntry(
+            param_box,
+            height=26,
+            placeholder_text="Volitelné zaměření pro AI střih (např. 'hledej detail produktu, reakce, nepoužitelné rozmazání')...",
+            font=ctk.CTkFont(size=11),
+        )
+        self.entry_vision_focus.grid(row=6, column=0, columnspan=2, padx=10, pady=(2, 6), sticky="ew")
+
+        self.chk_vision_cuts = ctk.CTkCheckBox(
+            param_box,
+            text="✂️ Detekovat střihy kamery (FFmpeg Scene Cuts)",
+            font=ctk.CTkFont(size=11),
+        )
+        if self.settings.get("vision_detect_cuts", True):
+            self.chk_vision_cuts.select()
+        self.chk_vision_cuts.grid(row=7, column=0, columnspan=2, padx=10, pady=(2, 3), sticky="w")
+
+        self.chk_vision_audio = ctk.CTkCheckBox(
+            param_box,
+            text="🎙️ Připojit i zvukový přepis (Whisper Turbo -> sjednocená osa Obraz + Zvuk)",
+            font=ctk.CTkFont(size=11),
+        )
+        if self.settings.get("vision_include_audio", False):
+            self.chk_vision_audio.select()
+        self.chk_vision_audio.grid(row=8, column=0, columnspan=2, padx=10, pady=3, sticky="w")
+
+        self.chk_vision_autosave = ctk.CTkCheckBox(
+            param_box,
+            text="💾 Automaticky ukládat .JSON + .MD + .SRT + DaVinci .EDL (+ Master Index složky)",
+            font=ctk.CTkFont(size=11),
+        )
+        if self.settings.get("vision_auto_save", True):
+            self.chk_vision_autosave.select()
+        self.chk_vision_autosave.grid(row=9, column=0, columnspan=2, padx=10, pady=(3, 8), sticky="w")
+
+        # Hlavní spouštěcí tlačítko dole vlevo
+        self.btn_run_vision = ctk.CTkButton(
+            left_col,
+            text="👁️ Spustit vizuální analýzu (CapRL-Video-4B / Qwen3-VL)",
+            height=44,
+            font=ctk.CTkFont(size=14, weight="bold"),
+            fg_color="#0ea5e9",
+            hover_color="#0284c7",
+            command=self._start_vision_analysis,
+        )
+        self.btn_run_vision.grid(row=1, column=0, padx=10, pady=(4, 8), sticky="ew")
+
+        # ==================== PRAVÝ PANEL: ŽIVÝ LOG, VYHLEDÁVÁNÍ & EXPORTY ====================
+        right_col = ctk.CTkFrame(tab, corner_radius=10)
+        right_col.grid(row=0, column=1, padx=(5, 8), pady=6, sticky="nsew")
+        right_col.grid_columnconfigure(0, weight=1)
+        right_col.grid_rowconfigure(2, weight=1)
+
+        # Horní nástrojová lišta exportu
+        v_toolbar = ctk.CTkFrame(right_col, fg_color="transparent")
+        v_toolbar.grid(row=0, column=0, padx=10, pady=(8, 4), sticky="ew")
+
+        ctk.CTkButton(
+            v_toolbar,
+            text="📋 Kopírovat pro AI Editora",
+            width=165,
+            height=28,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color="#7c3aed",
+            hover_color="#6d28d9",
+            command=self._copy_vision_output,
+        ).pack(side="left", padx=(0, 4))
+
+        ctk.CTkButton(
+            v_toolbar,
+            text="💾 .JSON",
+            width=66,
+            height=28,
+            font=ctk.CTkFont(size=11),
+            fg_color="#059669",
+            hover_color="#047857",
+            command=lambda: self._export_vision_output("json"),
+        ).pack(side="left", padx=3)
+
+        ctk.CTkButton(
+            v_toolbar,
+            text="📝 .MD",
+            width=62,
+            height=28,
+            font=ctk.CTkFont(size=11),
+            fg_color="#059669",
+            hover_color="#047857",
+            command=lambda: self._export_vision_output("md"),
+        ).pack(side="left", padx=3)
+
+        ctk.CTkButton(
+            v_toolbar,
+            text="🎬 .SRT",
+            width=64,
+            height=28,
+            font=ctk.CTkFont(size=11),
+            fg_color="#059669",
+            hover_color="#047857",
+            command=lambda: self._export_vision_output("srt"),
+        ).pack(side="left", padx=3)
+
+        ctk.CTkButton(
+            v_toolbar,
+            text="🎞️ DaVinci .EDL",
+            width=108,
+            height=28,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color="#d97706",
+            hover_color="#b45309",
+            command=lambda: self._export_vision_output("edl"),
+        ).pack(side="left", padx=3)
+
+        # Vyhledávání a filtrování přímo ve vygenerovaném logu
+        search_row = ctk.CTkFrame(right_col, fg_color="transparent")
+        search_row.grid(row=1, column=0, padx=10, pady=(0, 4), sticky="ew")
+        search_row.grid_columnconfigure(0, weight=1)
+
+        self.entry_vision_search = ctk.CTkEntry(
+            search_row,
+            height=28,
+            placeholder_text="🔍 Hledat v událostech napříč všemi analyzovanými videi (např. 'detail', 'mikrofon', 'text', 'auto')...",
+            font=ctk.CTkFont(size=11),
+        )
+        self.entry_vision_search.grid(row=0, column=0, padx=(0, 4), sticky="ew")
+        self.entry_vision_search.bind("<KeyRelease>", lambda _e: self._on_vision_search_changed())
+
+        ctk.CTkButton(
+            search_row,
+            text="✕",
+            width=30,
+            height=28,
+            fg_color=("gray70", "#334155"),
+            command=self._clear_vision_search,
+        ).grid(row=0, column=1)
+
+        # Hlavní výstupní pole
+        self.txt_vision_output = ctk.CTkTextbox(
+            right_col,
+            font=ctk.CTkFont(family="Consolas", size=12),
+            wrap="word",
+        )
+        self.txt_vision_output.grid(row=2, column=0, padx=10, pady=(2, 4), sticky="nsew")
+        self.txt_vision_output.insert(
+            "1.0",
+            "👁️ VIZUÁLNÍ AI LOG PRO AI VIDEO EDITING (CapRL-Video-4B & Qwen3-VL)\n"
+            "====================================================================\n\n"
+            "Zde se v reálném čase zobrazí podrobný timestampovaný popis všeho, co se na videu\n"
+            "(nebo v celé složce záběrů z kamery) vizuálně děje a nachází.\n\n"
+            "👉 Dva 100 % lokální způsoby spuštění na vašem PC:\n"
+            "1. 🤗 Lokální GPU (PyTorch / HuggingFace): Spustí přímo `internlm/CapRL-Video-4B` nebo\n"
+            "   `Qwen/Qwen3-VL-4B-Instruct` / `8B` na vaší GPU (první instalace 1 kliknutím přes `setup_vision_ai.bat`).\n"
+            "2. 🖥️ Lokální API Server: Okamžitě funguje s vaším Bionic Studiem / LM Studiem (stačí načíst\n"
+            "   GGUF model `Qwen3-VL-4B-Instruct` nebo `8B`), Ollamou nebo vLLM — bez instalace PyTorch!\n\n"
+            "📦 Výstupy připravené pro AI Video Editing & DaVinci Resolve:\n"
+            "• `.visual_log.json` — strukturovaná časová osa (události, záběr, objekty, OCR, střihy, audio)\n"
+            "• `.visual_log.md`   — přehledný Markdown log k přímému vložení do AI střihového agenta\n"
+            "• `.visual_log.srt`  — titulková stopa s popisem dění\n"
+            "• `.markers.edl`     — DaVinci Resolve Timeline Markers (Timeline -> Import -> Timeline Markers from EDL)\n"
+            "• `_AI_EDITING_MASTER_INDEX.json / .md` — sjednocený katalog celé složky videí!",
+        )
+
+        # Spodní statistický pruh
+        self.lbl_vision_stats = ctk.CTkLabel(
+            right_col,
+            text="📊 Připraveno. Vyberte video vlevo nebo celou složku videí a klikněte na Spustit.",
+            font=ctk.CTkFont(size=11),
+            text_color=("gray30", "#94a3b8"),
+            anchor="w",
+        )
+        self.lbl_vision_stats.grid(row=3, column=0, padx=12, pady=(0, 8), sticky="ew")
+
+        # Zobrazit správný podpanel podle zvoleného backendu (ověření proběhne 1× na konci __init__)
+        self._on_vision_backend_change(self.combo_vision_backend.get(), refresh=False)
+
+    # ------------------------------------------------------------------
     # ZÁLOŽKA 3: AI PŘEPIS (WHISPER) & BIONIC STUDIO
     # ------------------------------------------------------------------
     def _build_tab_ai(self):
@@ -1784,6 +2356,21 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
   3) **Černé pozadí / Zelené plátno .MP4** — malé soubory (NVENC s automatickým fallbackem na CPU x264).
   4) **Přímé vypálení (Burn-in)** — volitelně s funkcí **Center Crop 9:16** (bez černých pruhů) a frame-accurate ořezem!
   5) Vedle videa se vždy automaticky uloží soubory `.ASS`, `.SRT` i `.VTT`.
+
+--------------------------------------------------------------------
+3. 👁️ VIZUÁLNÍ AI LOG PRO AI VIDEO EDITING (CapRL-Video-4B & Qwen3-VL)
+--------------------------------------------------------------------
+• Analyzuje jednotlivé video, celou frontu nebo celou složku videí (včetně podsložek) a vytváří podrobný chronologický timestampovaný popis toho, co se v obraze děje a nachází (osoby, oblečení, akce, typ záběru, pohyb kamery, objekty, OCR texty na obrazovce, střihy).
+• Dva 100 % lokální režimy běhu u vás na PC:
+  1) **🤗 Lokální GPU (PyTorch / HuggingFace)**: Přímý běh `internlm/CapRL-Video-4B` (RL-trénovaný specialista na husté timestampované popisy videí) nebo `Qwen/Qwen3-VL-4B-Instruct` / `8B` na GPU (RTX 5060 Ti 16 GB). První instalace proběhne jedním kliknutím přes `setup_vision_ai.bat`. Modely se ukládají do `models_cache/hf_vlm`.
+  2) **🖥️ Lokální API Server**: Funguje okamžitě bez doinstalování PyTorch přes vaše **Bionic Studio / LM Studio** (stačí načíst GGUF model `Qwen3-VL-4B-Instruct` nebo `8B`), **Ollama** nebo **vLLM**.
+• Volitelně umí připojit i **Whisper Turbo zvukový přepis** (vznikne sjednocená multimodální časová osa `[OBRAZ]` + `[ŘEČ]`), podporuje **Resume** (přeskakování již zpracovaných klipů ve složce) a vyhledávání napříč všemi analyzovanými videi.
+• Exporty připravené pro AI Video Editing & DaVinci Resolve:
+  - `.visual_log.json` — strojově čitelný JSON pro AI video editing agenty / skripty
+  - `.visual_log.md` — přehledný Markdown pro vložení do LLM střihače
+  - `.visual_log.srt` — titulková stopa pro rychlý náhled v přehrávači / NLE
+  - `.markers.edl` — barevné Timeline Markery pro DaVinci Resolve (`Timeline -> Import -> Timeline Markers from EDL`)
+  - `_AI_EDITING_MASTER_INDEX.json / .md` — kompletní index celé složky videí v jednom souboru!
 """
         help_box.insert("1.0", guide_text)
         help_box.configure(state="disabled")
@@ -1975,6 +2562,8 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
         self.btn_reels_transcribe.configure(state=state)
         self.btn_reels_recorrect.configure(state=state)
         self.btn_reels_export.configure(state=state)
+        self.btn_run_vision.configure(state=state)
+        self.btn_vision_unload.configure(state=state)
         self.btn_transcribe.configure(state=state)
         self.btn_send_bionic.configure(state=state)
         self.btn_send_to_reels.configure(state=state)
@@ -3140,6 +3729,416 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
             self.after(0, _done)
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    # ------------------------------------------------------------------
+    # AKCE 6: VIZUÁLNÍ AI LOG PRO AI VIDEO EDITING (CAPRL-VIDEO-4B & QWEN3-VL)
+    # ------------------------------------------------------------------
+    def _is_vision_hf_backend(self) -> bool:
+        return "PyTorch" in self.combo_vision_backend.get() or "HuggingFace" in self.combo_vision_backend.get()
+
+    def _on_vision_backend_change(self, _choice: str = "", refresh: bool = True):
+        if self._is_vision_hf_backend():
+            self.vision_api_frame.grid_remove()
+            self.vision_hf_frame.grid()
+        else:
+            self.vision_hf_frame.grid_remove()
+            self.vision_api_frame.grid()
+        if refresh:
+            threading.Thread(target=self._refresh_vision_status_bg, daemon=True).start()
+
+    def _refresh_vision_status_bg(self):
+        if self._is_vision_hf_backend():
+            deps = check_local_vlm_dependencies()
+            txt = deps["status_text"]
+            color = ("#15803d", "#4ade80") if deps["ready"] else ("#b91c1c", "#f87171")
+            self.after(0, lambda t=txt, c=color: self.lbl_vision_backend_status.configure(text=t, text_color=c))
+        else:
+            url = self.entry_vision_api_url.get().strip()
+            if url:
+                self.visual_analyzer.api_backend.base_url = url.rstrip("/")
+            ok, msg, models = self.visual_analyzer.api_backend.check_connection()
+            color = ("#15803d", "#4ade80") if ok else ("#b91c1c", "#f87171")
+            prefix = "🟢 " if ok else "🔴 "
+
+            def _upd_api():
+                self.lbl_vision_backend_status.configure(text=prefix + msg, text_color=color)
+                if ok and self.entry_vision_api_url.get().strip() != self.visual_analyzer.api_backend.base_url:
+                    self.entry_vision_api_url.delete(0, "end")
+                    self.entry_vision_api_url.insert(0, self.visual_analyzer.api_backend.base_url)
+                if models:
+                    opts = ["Auto (Qwen3-VL / CapRL)"] + models
+                    cur = self.combo_vision_api_model.get()
+                    self.combo_vision_api_model.configure(values=opts)
+                    self.combo_vision_api_model.set(cur if cur in opts else opts[0])
+
+            self.after(0, _upd_api)
+
+    def _on_pick_vision_folder(self):
+        d = filedialog.askdirectory(title="Vyberte složku s videi pro dávkový vizuální AI log")
+        if d:
+            self.visual_folder_path = d
+            self.entry_vision_folder.delete(0, "end")
+            self.entry_vision_folder.insert(0, d)
+            self.combo_vision_source.set(VISION_SOURCE_OPTIONS[2])
+            self._save_settings()
+            vids = collect_videos_from_folder(d, recursive=bool(self.chk_vision_recursive.get()))
+            self.lbl_status.configure(text=f"📁 Složka vybrána: nalezeno {len(vids)} videí k vizuální analýze.")
+
+    def _on_pick_vision_local_model_dir(self):
+        d = filedialog.askdirectory(title="Vyberte lokální složku staženého modelu (CapRL-Video-4B / Qwen3-VL)")
+        if d:
+            self.entry_vision_custom_model.delete(0, "end")
+            self.entry_vision_custom_model.insert(0, d)
+            self._save_settings()
+
+    def _on_unload_vision_vram(self):
+        if self.is_busy:
+            return
+        self.visual_analyzer.unload_local_model()
+        self.lbl_status.configure(text="🧹 Lokální Vision model byl uvolněn z GPU VRAM.")
+
+    def _resolve_vision_prompt_mode(self) -> str:
+        val = self.combo_vision_mode.get()
+        if "CapRL-Video-4B" in val:
+            return PROMPT_MODE_CAPRL_OFFICIAL
+        if "Rychlý B-roll" in val:
+            return PROMPT_MODE_BROLL_FAST
+        return PROMPT_MODE_AI_EDITING
+
+    def _resolve_vision_lang(self) -> str:
+        val = self.combo_vision_lang.get().lower()
+        if "(en" in val or "angli" in val:
+            return "en"
+        if "(sk" in val or "sloven" in val:
+            return "sk"
+        return "cs"
+
+    def _resolve_vision_float_prefix(self, text: str, default_val: float) -> float:
+        try:
+            return float(text.split(" ")[0].replace(",", "."))
+        except Exception:
+            return default_val
+
+    def _collect_vision_targets(self) -> tuple[list[str], str | None]:
+        src_mode = self.combo_vision_source.get()
+        if "Celá složka" in src_mode:
+            folder = self.entry_vision_folder.get().strip()
+            if not folder or not os.path.isdir(folder):
+                messagebox.showwarning(
+                    "Chybí složka videí",
+                    "Nejprve prosím vyberte platnou složku videí tlačítkem '📁 Složka'.",
+                )
+                return [], None
+            vids = collect_videos_from_folder(folder, recursive=bool(self.chk_vision_recursive.get()))
+            if not vids:
+                messagebox.showwarning("Prázdná složka", f"Ve složce '{folder}' nebyla nalezena žádná podporovaná videa.")
+                return [], None
+            return vids, folder
+
+        if "Všechna videa ve frontě" in src_mode:
+            vids = [f for f in self.files if Path(f).suffix.lower() in SUPPORTED_VIDEO_EXTS and os.path.isfile(f)]
+            if not vids:
+                messagebox.showwarning("Žádná videa ve frontě", "Přidejte nejprve video soubory do levého panelu.")
+                return [], None
+            return vids, None
+
+        # Aktuálně vybrané video
+        target = self.selected_file or (self.files[0] if self.files else None)
+        if not target or not os.path.isfile(target):
+            messagebox.showwarning("Žádné video", "Vyberte prosím video v levém panelu nebo zvolte 'Celá složka videí'.")
+            return [], None
+        if Path(target).suffix.lower() not in SUPPORTED_VIDEO_EXTS:
+            messagebox.showwarning("Není video", f"Soubor '{os.path.basename(target)}' není podporované video.")
+            return [], None
+        return [target], None
+
+    def _start_vision_analysis(self):
+        video_paths, batch_folder = self._collect_vision_targets()
+        if not video_paths:
+            return
+
+        self._save_settings()
+
+        use_hf = self._is_vision_hf_backend()
+        backend_type = BACKEND_HF_LOCAL if use_hf else BACKEND_OPENAI_SERVER
+
+        if use_hf:
+            custom_mdl = self.entry_vision_custom_model.get().strip()
+            model_id = custom_mdl if custom_mdl else resolve_vision_model_id(self.combo_vision_hf_model.get())
+            api_url = None
+        else:
+            api_url = self.entry_vision_api_url.get().strip()
+            chosen_api = self.combo_vision_api_model.get().strip()
+            model_id = None if (not chosen_api or chosen_api.startswith("Auto")) else chosen_api
+
+        precision = self.combo_vision_precision.get()
+        prompt_mode = self._resolve_vision_prompt_mode()
+        out_lang = self._resolve_vision_lang()
+        sample_fps = self._resolve_vision_float_prefix(self.combo_vision_fps.get(), 1.0)
+        window_sec = self._resolve_vision_float_prefix(self.combo_vision_window.get(), 45.0)
+        max_side = int(self._resolve_vision_float_prefix(self.combo_vision_res.get(), 560.0))
+        custom_focus = self.entry_vision_focus.get().strip()
+        detect_cuts = bool(self.chk_vision_cuts.get())
+        include_audio = bool(self.chk_vision_audio.get())
+        auto_save = bool(self.chk_vision_autosave.get())
+        skip_existing = bool(self.chk_vision_skip_existing.get()) and len(video_paths) > 1
+
+        custom_out_dir = self.entry_out_dir.get().strip()
+        effective_out_dir = custom_out_dir if (custom_out_dir and os.path.isdir(custom_out_dir)) else batch_folder
+
+        whisper_model = self.combo_whisper_model.get()
+        whisper_device = self.combo_whisper_device.get()
+        whisper_lang = self.combo_whisper_lang.get()
+
+        self.cancel_event.clear()
+        self.visual_results = []
+        self.entry_vision_search.delete(0, "end")
+        self.txt_vision_output.delete("1.0", "end")
+        self.txt_vision_output.insert(
+            "1.0",
+            f"👁️ Spouštím vizuální analýzu ({len(video_paths)} {'video' if len(video_paths) == 1 else 'videí'})...\n"
+            f"Engine: {'Lokální PyTorch GPU' if use_hf else 'Lokální API Server'} | Model: {model_id or 'Auto'}\n"
+            f"{'=' * 68}\n\n",
+        )
+        self._set_busy(True, f"👁️ Zahajuji vizuální analýzu ({len(video_paths)} videí)...")
+        self.progress_bar.set(0.02)
+
+        def _on_prog(frac: float, msg: str):
+            self.after(0, lambda v=frac: self.progress_bar.set(v))
+            self.after(0, lambda m=msg: self.lbl_status.configure(text=m))
+
+        def _on_event_live(ev: dict):
+            line = f"[{ev['start_tc']} - {ev['end_tc']}] {ev['description']}\n"
+            self.after(0, lambda l=line: self._append_vision_live(l))
+
+        def _on_video_done(idx: int, total: int, res: dict, was_skipped: bool):
+            self.visual_results.append(res)
+            tag = "⏭️ (načteno z disku)" if was_skipped else f"✅ ({res.get('elapsed_sec', 0)} s)"
+            header_txt = (
+                f"\n{'=' * 68}\n"
+                f"🎬 [{idx}/{total}] {res['file_name']} ({res['duration_tc']}) {tag} "
+                f"— {len(res.get('events', []))} událostí, {len(res.get('scene_cuts', []))} střihů\n"
+                f"{'=' * 68}\n"
+            )
+            if was_skipped or total > 1:
+                body = video_log_to_markdown(res)
+                self.after(0, lambda h=header_txt, b=body: self._append_vision_live(h + b + "\n"))
+
+        def _worker():
+            try:
+                if len(video_paths) == 1:
+                    res = self.visual_analyzer.analyze_video(
+                        video_path=video_paths[0],
+                        backend_type=backend_type,
+                        model_id=model_id or "internlm/CapRL-Video-4B",
+                        api_base_url=api_url,
+                        precision=precision,
+                        prompt_mode=prompt_mode,
+                        output_language=out_lang,
+                        sample_fps=sample_fps,
+                        window_sec=window_sec,
+                        max_side=max_side,
+                        detect_cuts=detect_cuts,
+                        custom_focus=custom_focus,
+                        include_audio_transcript=include_audio,
+                        transcriber=self.transcriber if include_audio else None,
+                        whisper_model=whisper_model,
+                        whisper_device=whisper_device,
+                        whisper_lang=whisper_lang,
+                        progress_callback=_on_prog,
+                        event_callback=_on_event_live,
+                        cancel_event=self.cancel_event,
+                    )
+                    if auto_save:
+                        saved = save_video_visual_log(res, output_dir=effective_out_dir)
+                        res["saved_files"] = saved
+                    results = [res]
+                    master_paths = {}
+                    errors = []
+                else:
+                    results, master_paths, errors = self.visual_analyzer.analyze_batch(
+                        video_paths=video_paths,
+                        output_dir=effective_out_dir,
+                        skip_existing=skip_existing,
+                        auto_save=auto_save,
+                        progress_callback=_on_prog,
+                        video_done_callback=_on_video_done,
+                        cancel_event=self.cancel_event,
+                        backend_type=backend_type,
+                        model_id=model_id or "internlm/CapRL-Video-4B",
+                        api_base_url=api_url,
+                        precision=precision,
+                        prompt_mode=prompt_mode,
+                        output_language=out_lang,
+                        sample_fps=sample_fps,
+                        window_sec=window_sec,
+                        max_side=max_side,
+                        detect_cuts=detect_cuts,
+                        custom_focus=custom_focus,
+                        include_audio_transcript=include_audio,
+                        transcriber=self.transcriber if include_audio else None,
+                        whisper_model=whisper_model,
+                        whisper_device=whisper_device,
+                        whisper_lang=whisper_lang,
+                    )
+
+                def _finish():
+                    self.visual_results = results
+                    self._render_vision_results_text()
+                    total_ev = sum(len(r.get("events", [])) for r in results)
+                    total_cuts = sum(len(r.get("scene_cuts", [])) for r in results)
+                    total_dur = sum(float(r.get("duration_sec", 0.0)) for r in results)
+                    self.lbl_vision_stats.configure(
+                        text=(
+                            f"🟢 Hotovo: {len(results)}/{len(video_paths)} videí  •  "
+                            f"Stopáž: {format_tc_mmss(total_dur)}  •  "
+                            f"Události: {total_ev}  •  Střihy: {total_cuts}"
+                        ),
+                        text_color=("#15803d", "#4ade80"),
+                    )
+                    self.progress_bar.set(1.0 if results and not errors else 0.0)
+
+                    if self.cancel_event.is_set():
+                        self._set_busy(False, f"Operace zrušena. Zpracováno {len(results)}/{len(video_paths)} videí.")
+                    elif errors:
+                        self._set_busy(False, f"Vizuální analýza dokončena s chybami ({len(results)}/{len(video_paths)} OK).")
+                        messagebox.showerror("Chyby během vizuální analýzy", "\n\n".join(errors[:4]))
+                    else:
+                        extra = ""
+                        if master_paths.get("md"):
+                            extra = f"\n\n📦 Master Index složky uložen do:\n{master_paths['md']}\n{master_paths['json']}"
+                        elif results and results[0].get("saved_files"):
+                            sf = results[0]["saved_files"]
+                            extra = "\n\n💾 Automaticky uloženo:\n" + "\n".join(sf.values())
+                        self._set_busy(
+                            False,
+                            f"✅ Vizuální AI log hotov ({len(results)} videí, {total_ev} timestampovaných událostí)!",
+                        )
+                        messagebox.showinfo(
+                            "Vizuální AI Log dokončen",
+                            f"Úspěšně analyzováno {len(results)} videí ({total_ev} událostí, {total_cuts} střihů).{extra}",
+                        )
+
+                self.after(0, _finish)
+            except Exception as e:
+                err_s = str(e)
+
+                def _err():
+                    self.progress_bar.set(0.0)
+                    self._set_busy(False, f"❌ Chyba vizuální analýzy: {err_s}")
+                    self.lbl_vision_stats.configure(text=f"❌ {err_s[:120]}", text_color=("#b91c1c", "#f87171"))
+                    if not self.cancel_event.is_set():
+                        messagebox.showerror("Chyba vizuální analýzy", err_s)
+
+                self.after(0, _err)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _append_vision_live(self, text: str):
+        self.txt_vision_output.insert("end", text)
+        self.txt_vision_output.see("end")
+
+    def _render_vision_results_text(self, query: str = ""):
+        if not self.visual_results:
+            return
+        q = (query or "").strip().lower()
+        self.txt_vision_output.delete("1.0", "end")
+
+        if not q:
+            parts = [video_log_to_markdown(r) for r in self.visual_results]
+            self.txt_vision_output.insert("1.0", ("\n" + "-" * 68 + "\n\n").join(parts))
+            return
+
+        # Filtrovat události podle hledaného dotazu napříč všemi videi
+        matched_lines: list[str] = []
+        hit_count = 0
+        for r in self.visual_results:
+            v_hits = []
+            for ev in r.get("events", []):
+                haystack = " ".join([
+                    ev.get("description", ""),
+                    ev.get("shot", ""),
+                    " ".join(ev.get("objects") or []),
+                    ev.get("ocr", ""),
+                ]).lower()
+                if q in haystack:
+                    v_hits.append(f"  [{ev['start_tc']} - {ev['end_tc']}] {ev['description']}")
+                    hit_count += 1
+            for seg in r.get("audio_transcript", []):
+                if q in (seg.get("text") or "").lower():
+                    v_hits.append(f"  [{format_tc_mmss(seg['start'])} - {format_tc_mmss(seg['end'])}] 🎙️ {seg['text']}")
+                    hit_count += 1
+            if v_hits:
+                matched_lines.append(f"🎬 {r['file_name']} ({r['duration_tc']}):")
+                matched_lines.extend(v_hits)
+                matched_lines.append("")
+
+        if matched_lines:
+            header = f"🔍 Nalezeno {hit_count} výskytů pro „{query}“ napříč {len(self.visual_results)} videi:\n\n"
+            self.txt_vision_output.insert("1.0", header + "\n".join(matched_lines))
+        else:
+            self.txt_vision_output.insert("1.0", f"🔍 Výraz „{query}“ nebyl v analyzovaných videích nalezen.")
+
+    def _on_vision_search_changed(self):
+        if not self.visual_results:
+            return
+        self._render_vision_results_text(self.entry_vision_search.get())
+
+    def _clear_vision_search(self):
+        self.entry_vision_search.delete(0, "end")
+        self._render_vision_results_text("")
+
+    def _copy_vision_output(self):
+        content = self.txt_vision_output.get("1.0", "end").strip()
+        if not content:
+            return
+        self.clipboard_clear()
+        self.clipboard_append(content)
+        self.lbl_status.configure(text="📋 Vizuální AI log byl zkopírován do schránky (připraveno pro AI editora).")
+
+    def _export_vision_output(self, fmt: str):
+        if not self.visual_results:
+            messagebox.showwarning("Žádná data", "Nejprve spusťte vizuální analýzu alespoň jednoho videa.")
+            return
+
+        default_stem = (
+            Path(self.visual_results[0]["file_name"]).stem
+            if len(self.visual_results) == 1
+            else "AI_EDITING_MASTER_INDEX"
+        )
+        ext_map = {
+            "json": ("visual_log.json", "*.json"),
+            "md": ("visual_log.md", "*.md"),
+            "srt": ("visual_log.srt", "*.srt"),
+            "edl": ("markers.edl", "*.edl"),
+        }
+        suffix, pattern = ext_map[fmt]
+        save_path = filedialog.asksaveasfilename(
+            title=f"Exportovat vizuální log jako .{fmt.upper()}",
+            initialfile=f"{default_stem}.{suffix}",
+            defaultextension=f".{fmt}",
+            filetypes=[(f"Soubor {fmt.upper()}", pattern), ("Všechny soubory", "*.*")],
+        )
+        if not save_path:
+            return
+
+        if fmt == "json":
+            payload = self.visual_results[0] if len(self.visual_results) == 1 else {
+                "schema_version": "1.0",
+                "video_count": len(self.visual_results),
+                "videos": self.visual_results,
+            }
+            data = json.dumps(payload, indent=2, ensure_ascii=False)
+        elif fmt == "md":
+            data = ("\n---\n\n".join(video_log_to_markdown(r) for r in self.visual_results))
+        elif fmt == "srt":
+            data = video_log_to_srt(self.visual_results[0])
+        else:
+            data = video_log_to_edl_markers(self.visual_results[0])
+
+        with open(save_path, "w", encoding="utf-8") as f:
+            f.write(data)
+        self.lbl_status.configure(text=f"💾 Vizuální log uložen do: {save_path}")
 
 
 if __name__ == "__main__":

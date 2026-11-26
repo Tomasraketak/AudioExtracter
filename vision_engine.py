@@ -1,0 +1,1684 @@
+import os
+import re
+import gc
+import io
+import json
+import time
+import base64
+import shutil
+import inspect
+import tempfile
+import threading
+import subprocess
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from PIL import Image
+
+try:
+    import requests
+except ImportError:
+    requests = None  # type: ignore
+
+from media_engine import (
+    get_ffmpeg_exe,
+    probe_media_info,
+    build_accurate_seek_args,
+    CREATE_NO_WINDOW,
+)
+from subtitle_processor import (
+    parse_time_input,
+    format_timestamp_srt,
+    format_timestamp_mmss,
+)
+from ai_engine import BionicStudioClient, detect_bionic_server_url
+
+SUPPORTED_VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".flv", ".wmv", ".m4v", ".ts", ".mts"}
+
+# ==============================================================================
+# 1. KATALOG LOKÁLNÍCH VISION MODELŮ (Qwen3-VL & CapRL-Video-4B)
+# ==============================================================================
+
+BACKEND_HF_LOCAL = "hf_local"
+BACKEND_OPENAI_SERVER = "openai_server"
+
+PROMPT_MODE_AI_EDITING = "ai_editing"
+PROMPT_MODE_CAPRL_OFFICIAL = "caprl_official"
+PROMPT_MODE_BROLL_FAST = "broll_fast"
+
+VISION_MODEL_CATALOG: Dict[str, Dict[str, str]] = {
+    "CapRL-Video-4B (internlm/CapRL-Video-4B — Doporučeno pro hustý timestamp popis)": {
+        "repo_id": "internlm/CapRL-Video-4B",
+        "family": "caprl",
+        "vram_hint": "~9 GB (BF16) / ~4.5 GB (4-bit)",
+    },
+    "Qwen3-VL-4B-Instruct (Qwen/Qwen3-VL-4B-Instruct — Rychlý, výborná čeština & OCR)": {
+        "repo_id": "Qwen/Qwen3-VL-4B-Instruct",
+        "family": "qwen3_vl",
+        "vram_hint": "~9 GB (BF16) / ~4.5 GB (4-bit)",
+    },
+    "Qwen3-VL-8B-Instruct (Qwen/Qwen3-VL-8B-Instruct — Nejvyšší vizuální detail, 4-bit/BF16)": {
+        "repo_id": "Qwen/Qwen3-VL-8B-Instruct",
+        "family": "qwen3_vl",
+        "vram_hint": "~16 GB (BF16) / ~7 GB (4-bit)",
+    },
+    "Qwen3-VL-2B-Instruct (Qwen/Qwen3-VL-2B-Instruct — Ultra rychlý pro velké složky)": {
+        "repo_id": "Qwen/Qwen3-VL-2B-Instruct",
+        "family": "qwen3_vl",
+        "vram_hint": "~5 GB (BF16) / ~3 GB (4-bit)",
+    },
+    "CapRL-Qwen3VL-4B (internlm/CapRL-Qwen3VL-4B — Detailní popis scén & OCR)": {
+        "repo_id": "internlm/CapRL-Qwen3VL-4B",
+        "family": "caprl",
+        "vram_hint": "~9 GB (BF16) / ~4.5 GB (4-bit)",
+    },
+}
+
+VISION_SERVER_MODEL_KEYWORDS = (
+    "qwen3-vl",
+    "qwen3_vl",
+    "qwen2.5-vl",
+    "qwen2-vl",
+    "caprl",
+    "-vl",
+    "_vl",
+    "vision",
+    "internvl",
+    "llava",
+    "minicpm-v",
+    "gemma-3",
+    "gemma-4",
+    "pixtral",
+)
+
+
+def resolve_vision_model_id(selection: str) -> str:
+    """Převede popisek z GUI dropdownu nebo vlastní HF ID / lokální cestu na čisté ID modelu."""
+    clean = (selection or "").strip()
+    if clean in VISION_MODEL_CATALOG:
+        return VISION_MODEL_CATALOG[clean]["repo_id"]
+    return clean or "internlm/CapRL-Video-4B"
+
+
+def check_local_vlm_dependencies() -> Dict[str, Any]:
+    """
+    Zkontroluje, zda jsou v aktuálním Python prostředí nainstalované knihovny
+    pro přímý lokální běh HuggingFace Qwen3-VL / CapRL-Video-4B (torch, transformers, accelerate).
+    """
+    info: Dict[str, Any] = {
+        "ready": False,
+        "torch_ok": False,
+        "torch_version": None,
+        "cuda_available": False,
+        "gpu_name": None,
+        "vram_gb": None,
+        "transformers_ok": False,
+        "transformers_version": None,
+        "qwen3_vl_supported": False,
+        "accelerate_ok": False,
+        "bitsandbytes_ok": False,
+        "missing": [],
+        "status_text": "",
+    }
+
+    try:
+        import torch
+        info["torch_ok"] = True
+        info["torch_version"] = getattr(torch, "__version__", "unknown")
+        info["cuda_available"] = bool(torch.cuda.is_available())
+        if info["cuda_available"]:
+            try:
+                info["gpu_name"] = torch.cuda.get_device_name(0)
+                props = torch.cuda.get_device_properties(0)
+                info["vram_gb"] = round(props.total_memory / (1024 ** 3), 1)
+            except Exception:
+                pass
+    except Exception:
+        info["missing"].append("torch")
+
+    try:
+        import transformers
+        info["transformers_ok"] = True
+        info["transformers_version"] = getattr(transformers, "__version__", "unknown")
+        has_cls = (
+            hasattr(transformers, "Qwen3VLForConditionalGeneration")
+            or hasattr(transformers, "AutoModelForImageTextToText")
+        )
+        info["qwen3_vl_supported"] = has_cls
+    except Exception:
+        info["missing"].append("transformers>=4.57.0")
+
+    try:
+        import accelerate  # noqa: F401
+        info["accelerate_ok"] = True
+    except Exception:
+        info["missing"].append("accelerate")
+
+    try:
+        import bitsandbytes  # noqa: F401
+        info["bitsandbytes_ok"] = True
+    except Exception:
+        pass
+
+    info["ready"] = bool(info["torch_ok"] and info["transformers_ok"] and info["qwen3_vl_supported"])
+
+    if info["ready"]:
+        if info["cuda_available"]:
+            gpu = info["gpu_name"] or "NVIDIA CUDA GPU"
+            vram = f" ({info['vram_gb']} GB)" if info["vram_gb"] else ""
+            q4 = " • 4-bit OK" if info["bitsandbytes_ok"] else ""
+            info["status_text"] = (
+                f"🟢 Lokální GPU ready: {gpu}{vram} | PyTorch {info['torch_version']} | "
+                f"Transformers {info['transformers_version']}{q4}"
+            )
+        else:
+            info["status_text"] = (
+                f"🟡 Lokální CPU režim (CUDA neaktivní) | PyTorch {info['torch_version']} | "
+                f"Transformers {info['transformers_version']}"
+            )
+    else:
+        miss_str = ", ".join(info["missing"]) if info["missing"] else "transformers>=4.57.0"
+        info["status_text"] = (
+            f"🔴 Chybí balíčky pro přímý PyTorch GPU režim ({miss_str}). "
+            f"Spusťte 'setup_vision_ai.bat' NEBO přepněte na Lokální API Server (Bionic/LM Studio)."
+        )
+
+    return info
+
+
+# ==============================================================================
+# 2. ČASOVÉ POMOCNÍKY & PROMPTY PRO AI VIDEO EDITING / CapRL-Video-4B / Qwen3-VL
+# ==============================================================================
+
+def format_tc_mmss(seconds: float) -> str:
+    """Formátuje čas jako MM:SS nebo HH:MM:SS (celé sekundy pro přehledné vizuální logy)."""
+    total_s = max(0, int(round(float(seconds))))
+    s = total_s % 60
+    m = (total_s // 60) % 60
+    h = total_s // 3600
+    if h > 0:
+        return f"{h:02d}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
+
+
+def format_smpte_tc(seconds: float, fps: float = 30.0) -> str:
+    """Formátuje čas jako SMPTE Timecode HH:MM:SS:FF pro DaVinci Resolve EDL markery."""
+    safe_fps = max(1, int(round(fps or 30.0)))
+    total_frames = max(0, int(round(float(seconds) * safe_fps)))
+    ff = total_frames % safe_fps
+    total_s = total_frames // safe_fps
+    s = total_s % 60
+    m = (total_s // 60) % 60
+    h = total_s // 3600
+    return f"{h:02d}:{m:02d}:{s:02d}:{ff:02d}"
+
+
+def build_visual_analysis_prompt(
+    prompt_mode: str = PROMPT_MODE_AI_EDITING,
+    output_language: str = "cs",
+    window_start_sec: float = 0.0,
+    window_end_sec: float = 0.0,
+    total_duration_sec: float = 0.0,
+    custom_focus: str = "",
+    previous_context: str = "",
+    scene_cuts_in_window: Optional[List[float]] = None,
+) -> str:
+    """
+    Sestaví optimalizovaný prompt pro Qwen3-VL a CapRL-Video-4B:
+    - `caprl_official`: oficiální CapRL++ dense captioning prompt (maximální temporal reward)
+    - `ai_editing`: podrobný střihový log (objekty, osoby, akce, typ záběru, kamera, OCR, B-roll kvalita)
+    - `broll_fast`: rychlý kompaktní index pro třídění velkých složek záběrů
+    """
+    lang_code = (output_language or "cs").lower().strip()
+    is_czech = lang_code.startswith("cs") or "češt" in lang_code
+    is_slovak = lang_code.startswith("sk") or "sloven" in lang_code
+
+    win_range = f"[{format_tc_mmss(window_start_sec)} - {format_tc_mmss(window_end_sec)}]"
+    total_str = format_tc_mmss(total_duration_sec) if total_duration_sec > 0 else format_tc_mmss(window_end_sec)
+
+    cuts_note = ""
+    if scene_cuts_in_window:
+        cuts_tc = ", ".join(format_tc_mmss(c) for c in scene_cuts_in_window[:15])
+        if is_czech:
+            cuts_note = f"\nDetekované střihy kamery v tomto úseku: {cuts_tc}."
+        else:
+            cuts_note = f"\nDetected camera scene cuts in this segment: {cuts_tc}."
+
+    prev_note = ""
+    if previous_context.strip():
+        snippet = previous_context.strip()[-320:]
+        if is_czech:
+            prev_note = f"\nNavazuje na předchozí děj: {snippet}"
+        else:
+            prev_note = f"\nContinuing directly after: {snippet}"
+
+    focus_note = ""
+    if custom_focus.strip():
+        if is_czech:
+            focus_note = f"\nZvláštní zaměření uživatele (všímej si prioritně): {custom_focus.strip()}"
+        else:
+            focus_note = f"\nSpecial user focus (prioritize noting): {custom_focus.strip()}"
+
+    if prompt_mode == PROMPT_MODE_CAPRL_OFFICIAL:
+        # Oficiální prompt z internlm/CapRL-Video-4B optimalizovaný na RLVR timestamp-format reward
+        lang_req = (
+            "\nWrite the entire description in natural, precise Czech."
+            if is_czech
+            else ("\nWrite the entire description in natural, precise Slovak." if is_slovak else "")
+        )
+        return (
+            "You are a video captioner. Describe this video clip in strictly chronological order and in great detail.\n"
+            f"This clip covers {win_range} of a {total_str} video.{cuts_note}{prev_note}{focus_note}\n\n"
+            "Your description should cover:\n"
+            "1. **Key Visuals:** Detailed appearance of main characters (clothing, colors, expressions, gender) and prominent objects.\n"
+            "2. **Actions & Timestamps:** Specific movements, camera work, and interactions. "
+            "**Crucially, anchor every distinct shot, action, event, and state change with exact timestamps using the format `[mm:ss - mm:ss]` (one event per line).**\n"
+            "3. **Text / OCR & Screen Details:** Transcribe any visible on-screen text, signs, logos, or UI elements.\n"
+            "4. **Setting & Lighting:** Describe the background environment, composition, and lighting.\n"
+            f"Use absolute timestamps matching the video timeline {win_range}.{lang_req}\n\n"
+            "Example Format:\n"
+            f"[{format_tc_mmss(window_start_sec)} - {format_tc_mmss(min(window_end_sec, window_start_sec + 5))}] "
+            "Medium shot of a person in a dark hoodie adjusting a microphone on a wooden desk under warm studio lighting."
+        )
+
+    if prompt_mode == PROMPT_MODE_BROLL_FAST:
+        if is_czech:
+            return (
+                "Jsi asistent pro rychlé třídění B-roll záběrů do AI střihu videa.\n"
+                f"Analyzuj tento úsek videa {win_range} (celková délka {total_str}).{cuts_note}{prev_note}{focus_note}\n\n"
+                "Vypiš stručný, ale věcný chronologický seznam všech záběrů a vizuálních změn. "
+                "Každý záznam dej na samostatný řádek přesně ve formátu:\n"
+                "[MM:SS - MM:SS] (typ záběru / pohyb kamery) Co je přesně na obraze, kdo co dělá, hlavní objekty, případný text na obrazovce.\n"
+                "Nevymýšlej si nic, co na snímcích není vidět. Používej časy z rozsahu " + win_range + "."
+            )
+        return (
+            "You are a fast B-roll footage logger for AI video editing.\n"
+            f"Analyze this video segment {win_range} (total duration {total_str}).{cuts_note}{prev_note}{focus_note}\n\n"
+            "Output a concise, factual chronological list of every shot and visual event. "
+            "Put each event on its own line using strictly this format:\n"
+            "[MM:SS - MM:SS] (shot type / camera motion) Exact subjects, actions, prominent objects, and visible on-screen text.\n"
+            "Never hallucinate unseen details. Anchor all timestamps strictly inside " + win_range + "."
+        )
+
+    # Výchozí režim: PROMPT_MODE_AI_EDITING (nejbohatší pro AI Video Editing)
+    if is_czech:
+        return (
+            "Jsi elitní video logger a asistent střihače připravující podrobný vizuální podklad pro AI video editing.\n"
+            f"Analyzuj přesně tento úsek videa {win_range} (celková délka videa {total_str}).{cuts_note}{prev_note}{focus_note}\n\n"
+            "Popiš chronologicky a maximálně konkrétně vše, co se na videu vizuálně děje a nachází:\n"
+            "1. **Osoby & objekty:** vzhled, oblečení, barvy, výrazy obličeje, rekvizity, produkty, pozadí.\n"
+            "2. **Akce a změny v čase:** přesné pohyby, gesta, manipulace s předměty, vstupy/odchody ze záběru.\n"
+            "3. **Kamera & kompozice:** typ záběru (detail / polocelok / celek / POV / screencast), pohyb kamery (statická / pan / tilt / zoom / z ruky), osvětlení a kvalita obrazu (např. rozmazání, přeexpozice).\n"
+            "4. **Text na obrazovce (OCR):** přepiš viditelné nápisy, titulky, loga, grafy nebo rozhraní.\n"
+            "5. **Střihová poznámka:** zmiň, zda jde o dobrý B-roll, mluvící hlavu, akční moment nebo přechod.\n\n"
+            "STRIKTNÍ FORMÁT VÝSTUPU (jeden časový úsek na každý řádek):\n"
+            "[MM:SS - MM:SS] Podrobný popis záběru a děje. | Záběr: <typ a kamera> | Objekty: <klíčové objekty> | OCR: <text nebo nic>\n"
+            f"Používej výhradně časové značky v rozsahu {win_range}. Popisuj pouze to, co je skutečně vidět. Piš česky."
+        )
+
+    return (
+        "You are an expert video logger creating a detailed visual edit sheet for an AI video editing pipeline.\n"
+        f"Analyze this video segment {win_range} (total video duration {total_str}).{cuts_note}{prev_note}{focus_note}\n\n"
+        "Describe chronologically and concretely everything visually present and happening:\n"
+        "1. **Subjects & Objects:** appearance, clothing, colors, facial expressions, props, products, environment.\n"
+        "2. **Actions & Events:** exact movements, gestures, interactions, entrances/exits, state changes.\n"
+        "3. **Camera & Framing:** shot type (close-up / medium / wide / POV / screen recording), camera motion (static / pan / tilt / zoom / handheld), lighting, and visual issues (blur/shake).\n"
+        "4. **On-Screen Text (OCR):** visible titles, signs, logos, charts, or UI elements.\n"
+        "5. **Editing Utility:** B-roll / talking head / hero action / transition / unusable.\n\n"
+        "STRICT OUTPUT FORMAT (one timestamped segment per line):\n"
+        "[MM:SS - MM:SS] Detailed visual description of action and scene. | Shot: <framing & camera> | Objects: <key items> | OCR: <visible text or none>\n"
+        f"Anchor all timestamps strictly within {win_range}. Only describe what is actually visible."
+    )
+
+
+# ==============================================================================
+# 3. FFMPEG EXTRAKCE SNÍMKŮ & DETEKCE STŘIHŮ (NULOVÁ ZÁVISLOST NA DECORD/CV2)
+# ==============================================================================
+
+def detect_scene_cuts(
+    video_path: str,
+    threshold: float = 0.32,
+    min_gap_sec: float = 0.8,
+    cancel_event: Optional[threading.Event] = None,
+) -> List[float]:
+    """
+    Rychle detekuje střihy / změny scény pomocí FFmpeg filtru `select='gt(scene,threshold)'`.
+    Vrací seřazený seznam časů střihů v sekundách.
+    """
+    if cancel_event and cancel_event.is_set():
+        return []
+
+    ffmpeg = get_ffmpeg_exe()
+    cmd = [
+        ffmpeg, "-hide_banner", "-i", video_path,
+        "-an",
+        "-vf", f"select='gt(scene,{threshold:.2f})',showinfo",
+        "-vsync", "vfr",
+        "-f", "null", "-",
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=CREATE_NO_WINDOW,
+            timeout=180,
+        )
+        raw_times = [float(m) for m in re.findall(r"pts_time:\s*(\d+(?:\.\d+)?)", proc.stderr or "")]
+        cuts: List[float] = []
+        for t in sorted(raw_times):
+            if t < 0.25:
+                continue
+            if not cuts or (t - cuts[-1]) >= min_gap_sec:
+                cuts.append(round(t, 2))
+        return cuts
+    except Exception:
+        return []
+
+
+def extract_video_frames_for_window(
+    video_path: str,
+    start_sec: float,
+    end_sec: float,
+    sample_fps: float = 1.0,
+    max_side: int = 560,
+    max_frames: int = 48,
+) -> Tuple[List[Tuple[float, Image.Image]], float]:
+    """
+    Pomocí FFmpegu vyextrahuje snímky z časového okna [start_sec, end_sec] do paměti jako PIL RGB obrázky.
+    Vrací ([(abs_timestamp_sec, PIL.Image), ...], effective_fps).
+    """
+    start_sec = max(0.0, float(start_sec))
+    end_sec = max(start_sec + 0.2, float(end_sec))
+    window_dur = end_sec - start_sec
+    eff_fps = max(0.2, min(4.0, float(sample_fps)))
+
+    # Pokud by okno vygenerovalo více snímků než max_frames, dynamicky snížíme FPS
+    if window_dur * eff_fps > max_frames:
+        eff_fps = max(0.15, (max_frames - 0.5) / window_dur)
+
+    ffmpeg = get_ffmpeg_exe()
+    tmp_dir = tempfile.mkdtemp(prefix="bionic_vlm_frames_")
+    try:
+        pre_args, post_args = build_accurate_seek_args(
+            video_path, trim_start_sec=start_sec, trim_end_sec=end_sec, for_subtitle_filter=True
+        )
+        out_pattern = os.path.join(tmp_dir, "frame_%05d.jpg")
+        vf = (
+            f"fps={eff_fps:.4f},"
+            f"scale='min({max_side},iw)':'min({max_side},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2"
+        )
+        cmd = (
+            [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
+            + pre_args
+            + ["-i", video_path]
+            + post_args
+            + ["-an", "-vf", vf, "-q:v", "3", out_pattern]
+        )
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=CREATE_NO_WINDOW,
+            timeout=180,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"FFmpeg extrakce snímků selhala: {proc.stderr[-300:]}")
+
+        files = sorted(f for f in os.listdir(tmp_dir) if f.endswith(".jpg"))
+        if not files:
+            # Záloha pro extrémně krátké klipy (< 1/fps s): vytáhnout alespoň 1 snímek ze začátku okna
+            single_path = os.path.join(tmp_dir, "frame_00001.jpg")
+            cmd_single = (
+                [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
+                + pre_args
+                + ["-i", video_path]
+                + ["-frames:v", "1", "-vf", f"scale='min({max_side},iw)':'min({max_side},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2", "-q:v", "3", single_path]
+            )
+            subprocess.run(cmd_single, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=CREATE_NO_WINDOW, timeout=30)
+            files = sorted(f for f in os.listdir(tmp_dir) if f.endswith(".jpg"))
+
+        if len(files) > max_frames:
+            # Rovnoměrný výběr se zachováním prvního i posledního snímku
+            step = (len(files) - 1) / max(1, max_frames - 1)
+            keep_idx = sorted({int(round(i * step)) for i in range(max_frames)})
+            files = [files[i] for i in keep_idx]
+
+        frames_out: List[Tuple[float, Image.Image]] = []
+        n = len(files)
+        for i, fname in enumerate(files):
+            fp = os.path.join(tmp_dir, fname)
+            with Image.open(fp) as im:
+                rgb_img = im.convert("RGB")
+            if n == 1:
+                ts = start_sec
+            else:
+                ts = min(end_sec, start_sec + (i / eff_fps))
+            frames_out.append((round(ts, 2), rgb_img))
+
+        actual_fps = (n / window_dur) if window_dur > 0 and n > 1 else eff_fps
+        return frames_out, actual_fps
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _pil_to_jpeg_base64(img: Image.Image, quality: int = 82) -> str:
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, format="JPEG", quality=quality, optimize=True)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+# ==============================================================================
+# 4. PARSOVÁNÍ A NORMALIZACE TIMESTAMPŮ Z VÝSTUPU VLM (CapRL-Video-4B & Qwen3-VL)
+# ==============================================================================
+
+# Podporuje:
+#   [00:00 - 00:05], [00:00-00:05], [00:00 – 00:05], [00:00 -> 00:05], [00:01:05 - 00:01:12]
+#   [00:06] (bodový timestamp z CapRL-Video-4B!)
+#   00:00 - 00:05: (bez hranatých závorek na začátku řádku)
+_TS_TOKEN = r"\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?"
+_BRACKET_TS_RE = re.compile(
+    rf"\[({_TS_TOKEN})(?:\s*(?:-|–|—|->|-->|to)\s*({_TS_TOKEN}))?\]",
+    flags=re.IGNORECASE,
+)
+_LINE_START_BARE_TS_RE = re.compile(
+    rf"^(?:[-*•]\s*)?(?:\*\*)?({_TS_TOKEN})\s*(?:-|–|—|->|-->)\s*({_TS_TOKEN})(?:\*\*)?\s*[:\-–—]?\s*(.+)$",
+    flags=re.IGNORECASE,
+)
+
+
+def _extract_structured_fields(description: str) -> Dict[str, Any]:
+    """
+    Vytáhne volitelná strukturovaná pole `| Záběr: ... | Objekty: ... | OCR: ...`
+    nebo `| Shot: ... | Objects: ... | OCR: ...` pro strojové zpracování v JSONu.
+    """
+    clean_desc = description.strip()
+    shot_info = ""
+    objects: List[str] = []
+    ocr_text = ""
+
+    parts = [p.strip() for p in clean_desc.split("|")]
+    main_text = parts[0] if parts else clean_desc
+
+    for extra in parts[1:]:
+        m_shot = re.match(r"^(?:záběr|zaber|shot|kamera|camera)\s*:\s*(.+)$", extra, flags=re.IGNORECASE)
+        m_obj = re.match(r"^(?:objekty|objects|items|předměty)\s*:\s*(.+)$", extra, flags=re.IGNORECASE)
+        m_ocr = re.match(r"^(?:ocr|text|nápisy)\s*:\s*(.+)$", extra, flags=re.IGNORECASE)
+        if m_shot:
+            shot_info = m_shot.group(1).strip()
+        elif m_obj:
+            raw_objs = m_obj.group(1).strip()
+            if raw_objs.lower() not in {"nic", "none", "n/a", "-", "žádné"}:
+                objects = [o.strip() for o in re.split(r"[,;]", raw_objs) if o.strip()]
+        elif m_ocr:
+            raw_ocr = m_ocr.group(1).strip()
+            if raw_ocr.lower() not in {"nic", "none", "n/a", "-", "žádný", "žádné"}:
+                ocr_text = raw_ocr
+        else:
+            main_text = (main_text + " " + extra).strip()
+
+    # Vyčistit případný markdown bold kolem hlavního textu
+    main_text = re.sub(r"\*\*([^*]+)\*\*", r"\1", main_text).strip()
+    main_text = re.sub(r"^[:\-–—\s]+", "", main_text).strip()
+
+    return {
+        "description": main_text,
+        "shot": shot_info,
+        "objects": objects,
+        "ocr": ocr_text,
+    }
+
+
+def parse_timestamped_visual_events(
+    raw_text: str,
+    window_start_sec: float = 0.0,
+    window_end_sec: float = 0.0,
+    total_duration_sec: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Vyparsuje chronologické události s časovými značkami z odpovědi Qwen3-VL / CapRL-Video-4B:
+    - Zvládá řádkový výstup (`[00:00 - 00:05] ...`), holé časové rozsahy (`00:00 - 00:05: ...`)
+      i CapRL inline formát více `[mm:ss]` tagů uvnitř jednoho odstavce!
+    - Automaticky rozpozná, zda model vrátil lokální časy okna (`00:00..00:45`) pro okno
+      začínající později (např. `01:00..01:45`), a přesně je přepočte na globální čas videa.
+    """
+    cleaned = BionicStudioClient.clean_llm_reply(raw_text or "")
+    cleaned = re.sub(r"```[a-zA-Z]*\n?", "", cleaned).replace("```", "").strip()
+    if not cleaned:
+        return []
+
+    raw_events: List[Dict[str, Any]] = []
+
+    # 1. Zkusit parsovat řádek po řádku a podporovat i inline [mm:ss] tokeny v rámci jednoho odstavce
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        matches = list(_BRACKET_TS_RE.finditer(line))
+        if matches:
+            for idx, m in enumerate(matches):
+                s_val = parse_time_input(m.group(1))
+                e_val = parse_time_input(m.group(2)) if m.group(2) else None
+                if s_val is None:
+                    continue
+                seg_start = m.end()
+                seg_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(line)
+                body = line[seg_start:seg_end].strip()
+                # Odstranit úvodní markdown / dvojtečky / odrážky
+                body = re.sub(r"^\*\*\s*", "", body)
+                body = re.sub(r"^[:\-–—\s]+", "", body).strip()
+                if not body:
+                    continue
+                raw_events.append({
+                    "start_sec": float(s_val),
+                    "end_sec": float(e_val) if (e_val is not None and e_val >= s_val) else None,
+                    "raw_body": body,
+                })
+            continue
+
+        m_bare = _LINE_START_BARE_TS_RE.match(line)
+        if m_bare:
+            s_val = parse_time_input(m_bare.group(1))
+            e_val = parse_time_input(m_bare.group(2))
+            body = m_bare.group(3).strip()
+            if s_val is not None and body:
+                raw_events.append({
+                    "start_sec": float(s_val),
+                    "end_sec": float(e_val) if (e_val is not None and e_val >= s_val) else None,
+                    "raw_body": body,
+                })
+            continue
+
+        # Pokračovací řádek předchozí události (pokud to není obecný úvodní komentář)
+        if raw_events and not line.lower().startswith(("here is", "tady je", "níže je", "note:", "poznámka:")):
+            raw_events[-1]["raw_body"] = (raw_events[-1]["raw_body"] + " " + line).strip()
+
+    # Fallback: pokud model nevypsal žádné časové značky, přiřadit celé okno jako 1 událost
+    if not raw_events:
+        fields = _extract_structured_fields(cleaned)
+        s_sec = max(0.0, float(window_start_sec))
+        e_sec = max(s_sec + 0.5, float(window_end_sec or total_duration_sec or (s_sec + 5.0)))
+        if total_duration_sec and total_duration_sec > 0:
+            e_sec = min(float(total_duration_sec), e_sec)
+        return [{
+            "start_sec": round(s_sec, 2),
+            "end_sec": round(e_sec, 2),
+            "start_tc": format_tc_mmss(s_sec),
+            "end_tc": format_tc_mmss(e_sec),
+            "description": fields["description"],
+            "shot": fields["shot"],
+            "objects": fields["objects"],
+            "ocr": fields["ocr"],
+        }]
+
+    # 2. Detekovat, zda model použil lokální časy okna (0..window_dur) místo absolutních (window_start..window_end)
+    window_dur = max(1.0, float(window_end_sec - window_start_sec)) if window_end_sec > window_start_sec else 60.0
+    needs_offset = False
+    if window_start_sec >= 4.0:
+        starts = [ev["start_sec"] for ev in raw_events]
+        local_like = sum(1 for s in starts if s < window_start_sec - 2.0 and s <= window_dur + 4.0)
+        if local_like >= max(1, int(len(starts) * 0.6)):
+            needs_offset = True
+
+    max_cap = float(total_duration_sec) if (total_duration_sec and total_duration_sec > 0) else (
+        float(window_end_sec) if window_end_sec > 0 else 10**9
+    )
+
+    normalized: List[Dict[str, Any]] = []
+    for i, ev in enumerate(raw_events):
+        s_sec = ev["start_sec"] + (window_start_sec if needs_offset else 0.0)
+        e_raw = ev["end_sec"]
+        if e_raw is not None:
+            e_sec = e_raw + (window_start_sec if needs_offset else 0.0)
+        else:
+            # Bodový timestamp [00:06] -> odvodit konec ze začátku další události nebo konce okna
+            if i + 1 < len(raw_events):
+                nxt_s = raw_events[i + 1]["start_sec"] + (window_start_sec if needs_offset else 0.0)
+                e_sec = nxt_s if nxt_s > s_sec else (s_sec + 2.0)
+            else:
+                e_sec = window_end_sec if window_end_sec > s_sec else (s_sec + 3.0)
+
+        s_sec = max(0.0, min(max_cap, s_sec))
+        e_sec = max(s_sec + 0.5, min(max_cap, e_sec)) if max_cap > s_sec + 0.5 else max(s_sec, max_cap)
+
+        fields = _extract_structured_fields(ev["raw_body"])
+        if not fields["description"]:
+            continue
+
+        normalized.append({
+            "start_sec": round(s_sec, 2),
+            "end_sec": round(e_sec, 2),
+            "start_tc": format_tc_mmss(s_sec),
+            "end_tc": format_tc_mmss(e_sec),
+            "description": fields["description"],
+            "shot": fields["shot"],
+            "objects": fields["objects"],
+            "ocr": fields["ocr"],
+        })
+
+    normalized.sort(key=lambda x: (x["start_sec"], x["end_sec"]))
+    return normalized
+
+
+def deduplicate_window_events(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Odstraní případné duplicitní události vzniklé v 2–3s překryvu mezi po sobě jdoucími okny."""
+    if len(events) <= 1:
+        return events
+    ordered = sorted(events, key=lambda x: (x["start_sec"], x["end_sec"]))
+    deduped: List[Dict[str, Any]] = []
+    for ev in ordered:
+        if deduped:
+            prev = deduped[-1]
+            same_time = abs(ev["start_sec"] - prev["start_sec"]) <= 1.5 and abs(ev["end_sec"] - prev["end_sec"]) <= 2.0
+            if same_time and ev["description"].lower() == prev["description"].lower():
+                continue
+        deduped.append(ev)
+    return deduped
+
+
+def merge_visual_and_audio_timeline(
+    visual_events: List[Dict[str, Any]],
+    audio_segments: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """
+    Spojí vizuální události (`[VISUAL]`) a Whisper zvukový přepis (`[AUDIO]`) do jedné
+    chronologické multimodální časové osy připravené přímo pro AI video editing.
+    """
+    merged: List[Dict[str, Any]] = []
+    for ev in visual_events:
+        merged.append({
+            "type": "visual",
+            "start_sec": float(ev["start_sec"]),
+            "end_sec": float(ev["end_sec"]),
+            "start_tc": ev.get("start_tc") or format_tc_mmss(ev["start_sec"]),
+            "end_tc": ev.get("end_tc") or format_tc_mmss(ev["end_sec"]),
+            "text": ev["description"],
+            "shot": ev.get("shot", ""),
+            "objects": ev.get("objects", []),
+            "ocr": ev.get("ocr", ""),
+        })
+    for seg in audio_segments:
+        txt = (seg.get("text") or "").strip()
+        if not txt:
+            continue
+        s = float(seg.get("start", 0.0))
+        e = float(seg.get("end", s + 0.5))
+        merged.append({
+            "type": "audio",
+            "start_sec": round(s, 2),
+            "end_sec": round(e, 2),
+            "start_tc": format_tc_mmss(s),
+            "end_tc": format_tc_mmss(e),
+            "text": txt,
+        })
+    merged.sort(key=lambda x: (x["start_sec"], 0 if x["type"] == "visual" else 1))
+    return merged
+
+
+# ==============================================================================
+# 5. LOKÁLNÍ INFERENCE BACKENDY (1. OpenAI Vision API Server, 2. PyTorch HF GPU)
+# ==============================================================================
+
+class OpenAIVisionServerBackend:
+    """
+    Lokální Vision backend pro OpenAI-kompatibilní servery:
+    - Bionic Studio / LM Studio (např. Qwen3-VL-4B-Instruct-GGUF, Qwen3-VL-8B-Instruct-GGUF)
+    - vLLM (`vllm serve internlm/CapRL-Video-4B` nebo `Qwen/Qwen3-VL-4B-Instruct`)
+    - Ollama (`http://localhost:11434/v1` s `qwen3-vl`) / llama.cpp `llama-server`
+    Funguje ihned v základním `.venv` bez nutnosti instalovat PyTorch!
+    """
+
+    def __init__(self, base_url: Optional[str] = None, api_key: str = "lm-studio"):
+        self.base_url = (base_url or detect_bionic_server_url()).rstrip("/")
+        self.api_key = api_key
+        self.last_models: List[str] = []
+
+    def check_connection(self) -> Tuple[bool, str, List[str]]:
+        if requests is None:
+            return False, "Chybí knihovna 'requests'.", []
+
+        candidates = [self.base_url]
+        for fb in ("http://localhost:1235/v1", "http://localhost:1234/v1", "http://localhost:8000/v1", "http://localhost:11434/v1"):
+            if fb not in candidates:
+                candidates.append(fb)
+
+        for url in candidates:
+            try:
+                resp = requests.get(
+                    f"{url}/models",
+                    headers={"Authorization": f"Bearer {self.api_key}"},
+                    timeout=3,
+                )
+                if resp.status_code == 200:
+                    self.base_url = url
+                    data = resp.json()
+                    models = [m.get("id", "unknown") for m in data.get("data", [])]
+                    # Filtrovat zjevně ne-LLM / audio / embedding modely
+                    filtered = [
+                        m for m in models
+                        if not any(kw in m.lower() for kw in ("whisper", "embed", "nomic", "rerank", "tts"))
+                    ]
+                    self.last_models = filtered or models
+                    vl_models = [m for m in self.last_models if any(k in m.lower() for k in VISION_SERVER_MODEL_KEYWORDS)]
+                    best = vl_models[0] if vl_models else (self.last_models[0] if self.last_models else "unknown")
+                    return True, f"Připojeno na {url} (Vision model: {best})", self.last_models
+            except Exception:
+                continue
+
+        self.last_models = []
+        return False, f"Lokální Vision API server na {self.base_url} neběží.", []
+
+    def choose_vision_model(self, preferred_model: Optional[str] = None) -> str:
+        pref = (preferred_model or "").strip()
+        if pref and not pref.startswith("Auto"):
+            if not self.last_models or pref in self.last_models:
+                return pref
+        for m in self.last_models:
+            low = m.lower()
+            if "caprl" in low or "qwen3-vl" in low or "qwen3_vl" in low:
+                return m
+        for m in self.last_models:
+            if any(k in m.lower() for k in VISION_SERVER_MODEL_KEYWORDS):
+                return m
+        return self.last_models[0] if self.last_models else (pref or "qwen3-vl-4b-instruct")
+
+    def describe_window(
+        self,
+        frames: List[Tuple[float, Image.Image]],
+        prompt: str,
+        model_id: Optional[str] = None,
+        temperature: float = 0.2,
+        max_tokens: int = 1600,
+        timeout: int = 300,
+    ) -> Tuple[str, str]:
+        if requests is None:
+            raise RuntimeError("Chybí knihovna 'requests' pro komunikaci s lokálním Vision serverem.")
+
+        if not self.last_models:
+            ok, msg, _ = self.check_connection()
+            if not ok:
+                raise RuntimeError(f"Nelze se připojit k lokálnímu Vision serveru: {msg}")
+
+        chosen_model = self.choose_vision_model(model_id)
+
+        # Sestavit interleaved [časový popisek] + [JPEG snímek] pro přesnou časovou orientaci v OpenAI Vision API
+        content: List[Dict[str, Any]] = []
+        for ts_sec, pil_img in frames:
+            b64 = _pil_to_jpeg_base64(pil_img, quality=80)
+            content.append({"type": "text", "text": f"Frame [{format_tc_mmss(ts_sec)}]:"})
+            content.append({
+                "type": "image_url",
+                "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
+            })
+        content.append({"type": "text", "text": prompt})
+
+        url = f"{self.base_url}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        payload_full: Dict[str, Any] = {
+            "model": chosen_model,
+            "messages": [{"role": "user", "content": content}],
+            "temperature": temperature,
+            "top_p": 0.9,
+            "max_tokens": max_tokens,
+            "chat_template_kwargs": {"enable_thinking": False},
+            "reasoning_effort": "none",
+        }
+        payload_std: Dict[str, Any] = {
+            "model": chosen_model,
+            "messages": [{"role": "user", "content": content}],
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+
+        resp = requests.post(url, json=payload_full, headers=headers, timeout=timeout)
+        if resp.status_code in (400, 422):
+            resp = requests.post(url, json=payload_std, headers=headers, timeout=timeout)
+
+        if resp.status_code != 200:
+            raise RuntimeError(
+                f"Lokální Vision server vrátil chybu HTTP {resp.status_code}: {resp.text[:500]}"
+            )
+
+        data = resp.json()
+        choices = data.get("choices", [])
+        if not choices:
+            raise RuntimeError("Lokální Vision server vrátil prázdnou odpověď.")
+        raw_reply = choices[0].get("message", {}).get("content", "") or ""
+        return BionicStudioClient.clean_llm_reply(raw_reply), chosen_model
+
+
+class LocalTransformersVLMBackend:
+    """
+    Přímý lokální HuggingFace / PyTorch CUDA backend pro:
+    - `internlm/CapRL-Video-4B` (architektura `qwen3_vl`, RL-trénovaný dense timestamped video captioner)
+    - `Qwen/Qwen3-VL-4B-Instruct`, `Qwen/Qwen3-VL-8B-Instruct`, `Qwen/Qwen3-VL-2B-Instruct`
+    - Libovolný lokální adresář se staženým Qwen3-VL / CapRL checkpointem.
+
+    Podporuje BF16/FP16 na RTX 5060 Ti 16GB i volitelnou 4-bit NF4 kvantizaci (`bitsandbytes`),
+    ukládá modely lokálně do `models_cache/hf_vlm` a umí kdykoliv čistě uvolnit VRAM (`unload()`).
+    """
+
+    def __init__(self, cache_dir: Optional[str] = None):
+        base_cache = cache_dir or os.path.join(os.path.dirname(os.path.abspath(__file__)), "models_cache", "hf_vlm")
+        self.cache_dir = base_cache
+        os.makedirs(self.cache_dir, exist_ok=True)
+        self._model = None
+        self._processor = None
+        self._loaded_key: Optional[str] = None
+
+    def is_loaded(self) -> bool:
+        return self._model is not None
+
+    def unload(self):
+        """Uvolní načtený VLM model z GPU VRAM i RAM (ideální při přechodu zpět na Whisper / DaVinci)."""
+        self._model = None
+        self._processor = None
+        self._loaded_key = None
+        gc.collect()
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+                torch.cuda.ipc_collect()
+        except Exception:
+            pass
+
+    def _load_model(
+        self,
+        model_id: str,
+        precision: str = "auto",
+        progress_callback: Optional[Callable[[float, str], None]] = None,
+    ):
+        deps = check_local_vlm_dependencies()
+        if not deps["ready"]:
+            raise RuntimeError(
+                "Pro přímý lokální běh HuggingFace modelů (CapRL-Video-4B / Qwen3-VL) chybí knihovny: "
+                f"{', '.join(deps['missing']) or 'transformers>=4.57.0'}.\n"
+                "👉 Řešení 1: Spusťte jednou 'setup_vision_ai.bat' ve složce projektu (nainstaluje PyTorch CUDA + Transformers).\n"
+                "👉 Řešení 2: Přepněte engine na 'Lokální API Server (Bionic Studio / LM Studio / Ollama / vLLM)'."
+            )
+
+        load_key = f"{model_id}::{precision}"
+        if self._model is not None and self._loaded_key == load_key:
+            return
+
+        # Uvolnit předchozí model z VRAM před načtením nového
+        if self._model is not None:
+            self.unload()
+
+        import torch
+        import transformers
+        from transformers import AutoProcessor
+
+        model_cls = getattr(
+            transformers,
+            "Qwen3VLForConditionalGeneration",
+            getattr(transformers, "AutoModelForImageTextToText", None),
+        )
+        if model_cls is None:
+            raise RuntimeError("Nainstalovaná verze knihovny `transformers` nepodporuje Qwen3-VL. Aktualizujte přes `pip install -U transformers>=4.57.0`.")
+
+        if progress_callback:
+            progress_callback(0.05, f"Načítám lokální VLM model '{model_id}' (první spuštění stáhne váhy do models_cache/hf_vlm)...")
+
+        use_cuda = torch.cuda.is_available() and "cpu" not in precision.lower()
+        want_4bit = "4-bit" in precision.lower() or "4bit" in precision.lower()
+        want_fp16 = "fp16" in precision.lower()
+
+        if use_cuda:
+            if want_fp16:
+                dtype = torch.float16
+            elif torch.cuda.is_bf16_supported():
+                dtype = torch.bfloat16
+            else:
+                dtype = torch.float16
+        else:
+            dtype = torch.float32
+
+        load_kwargs: Dict[str, Any] = {
+            "cache_dir": self.cache_dir,
+            "trust_remote_code": True,
+        }
+        # Kompatibilita dtype vs torch_dtype mezi transformers 4.5x a 5.x
+        sig_params = inspect.signature(model_cls.from_pretrained).parameters
+        if "dtype" in sig_params:
+            load_kwargs["dtype"] = dtype
+        else:
+            load_kwargs["torch_dtype"] = dtype
+
+        if use_cuda:
+            load_kwargs["device_map"] = "auto"
+            if want_4bit:
+                if not deps["bitsandbytes_ok"]:
+                    raise RuntimeError(
+                        "Pro 4-bit kvantizaci není nainstalována knihovna `bitsandbytes`. "
+                        "Zvolte 'Auto BF16' nebo spusťte `pip install bitsandbytes`."
+                    )
+                from transformers import BitsAndBytesConfig
+                load_kwargs["quantization_config"] = BitsAndBytesConfig(
+                    load_in_4bit=True,
+                    bnb_4bit_quant_type="nf4",
+                    bnb_4bit_use_double_quant=True,
+                    bnb_4bit_compute_dtype=dtype,
+                )
+
+        self._processor = AutoProcessor.from_pretrained(
+            model_id,
+            cache_dir=self.cache_dir,
+            trust_remote_code=True,
+        )
+        self._model = model_cls.from_pretrained(model_id, **load_kwargs)
+        self._model.eval()
+        self._loaded_key = load_key
+
+    def _prepare_inputs(
+        self,
+        frames: List[Tuple[float, Image.Image]],
+        prompt: str,
+        sample_fps: float,
+        window_duration_sec: float,
+    ):
+        """
+        Připraví vstupy pro `Qwen3VLProcessor`:
+        1. Primárně nativní video režim (`type: "video"`) s přesnou `video_metadata`
+           (`fps`, `duration`, `total_num_frames`, `frames_indices`, `do_sample_frames=False`),
+           který aktivuje Qwen3-VL temporal patch merging (2× méně tokenů) a přesnou distribuci CapRL-Video-4B!
+        2. Fallback na interleaved `[MM:SS]` + `type: "image"` při odlišné verzi `transformers`.
+        """
+        pil_frames = [im for _, im in frames]
+        # Qwen3-VL temporal_patch_size=2 vyžaduje sudý počet video snímků (>=2) pro optimální video vstup
+        video_frames = list(pil_frames)
+        if len(video_frames) == 1:
+            video_frames.append(video_frames[0])
+        elif len(video_frames) % 2 == 1:
+            video_frames.append(video_frames[-1])
+
+        video_meta = [{
+            "fps": max(0.2, float(sample_fps)),
+            "duration": max(0.5, float(window_duration_sec)),
+            "total_num_frames": len(video_frames),
+            "frames_indices": list(range(len(video_frames))),
+        }]
+
+        # Pokus 1: nativní Qwen3-VL video pipeline (přesně odpovídá tréninku CapRL-Video-4B a Qwen3-VL)
+        try:
+            messages_video = [{
+                "role": "user",
+                "content": [
+                    {"type": "video", "video": video_frames},
+                    {"type": "text", "text": prompt},
+                ],
+            }]
+            text_prompt = self._processor.apply_chat_template(
+                messages_video,
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            inputs = self._processor(
+                text=[text_prompt],
+                videos=[video_frames],
+                video_metadata=video_meta,
+                do_sample_frames=False,
+                padding=True,
+                return_tensors="pt",
+            )
+            return inputs
+        except Exception:
+            pass
+
+        # Pokus 2: přímý interleaved multi-image fallback s explicitními časovými značkami
+        content: List[Dict[str, Any]] = []
+        for ts_sec, pil_img in frames:
+            content.append({"type": "text", "text": f"[{format_tc_mmss(ts_sec)}]"})
+            content.append({"type": "image", "image": pil_img})
+        content.append({"type": "text", "text": prompt})
+
+        messages_imgs = [{"role": "user", "content": content}]
+        try:
+            return self._processor.apply_chat_template(
+                messages_imgs,
+                tokenize=True,
+                add_generation_prompt=True,
+                return_dict=True,
+                return_tensors="pt",
+            )
+        except Exception:
+            text_prompt = self._processor.apply_chat_template(
+                messages_imgs,
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            return self._processor(
+                text=[text_prompt],
+                images=pil_frames,
+                padding=True,
+                return_tensors="pt",
+            )
+
+    def describe_window(
+        self,
+        frames: List[Tuple[float, Image.Image]],
+        prompt: str,
+        model_id: str = "internlm/CapRL-Video-4B",
+        precision: str = "auto",
+        sample_fps: float = 1.0,
+        window_duration_sec: float = 30.0,
+        temperature: float = 0.2,
+        max_new_tokens: int = 1600,
+        progress_callback: Optional[Callable[[float, str], None]] = None,
+    ) -> Tuple[str, str]:
+        self._load_model(model_id=model_id, precision=precision, progress_callback=progress_callback)
+
+        import torch
+
+        inputs = self._prepare_inputs(
+            frames=frames,
+            prompt=prompt,
+            sample_fps=sample_fps,
+            window_duration_sec=window_duration_sec,
+        )
+        device = getattr(self._model, "device", None)
+        if device is not None:
+            inputs = {k: (v.to(device) if hasattr(v, "to") else v) for k, v in inputs.items()}
+
+        gen_kwargs: Dict[str, Any] = {
+            "max_new_tokens": int(max_new_tokens),
+            "repetition_penalty": 1.05,
+        }
+        if temperature and temperature > 0.05:
+            gen_kwargs["do_sample"] = True
+            gen_kwargs["temperature"] = float(temperature)
+            gen_kwargs["top_p"] = 0.9
+        else:
+            gen_kwargs["do_sample"] = False
+
+        with torch.inference_mode():
+            generated_ids = self._model.generate(**inputs, **gen_kwargs)
+
+        in_ids = inputs["input_ids"]
+        trimmed = [out_ids[len(inp):] for inp, out_ids in zip(in_ids, generated_ids)]
+        decoded = self._processor.batch_decode(
+            trimmed,
+            skip_special_tokens=True,
+            clean_up_tokenization_spaces=False,
+        )
+        raw_reply = decoded[0] if decoded else ""
+
+        # Průběžně čistit dočasné tenzory v CUDA cache mezi okny
+        del inputs, generated_ids, trimmed
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        return BionicStudioClient.clean_llm_reply(raw_reply), model_id
+
+
+# ==============================================================================
+# 6. EXPORTY PRO AI VIDEO EDITING (JSON, MARKDOWN, SRT, DAVINCI EDL MARKERS)
+# ==============================================================================
+
+def video_log_to_markdown(result: Dict[str, Any]) -> str:
+    """Vygeneruje čistý, bohatý Markdown log optimalizovaný pro AI video editační agenty i člověka."""
+    fname = result.get("file_name", "video")
+    dur_str = format_tc_mmss(result.get("duration_sec", 0.0))
+    w = result.get("width", 0)
+    h = result.get("height", 0)
+    fps = result.get("fps", 30.0)
+    model = result.get("model", "")
+    cuts = result.get("scene_cuts") or []
+    events = result.get("events") or []
+    audio_segs = result.get("audio_transcript") or []
+
+    lines: List[str] = [
+        f"# 🎬 Visual Edit Log: {fname}",
+        "",
+        f"- **Soubor:** `{result.get('file_path', fname)}`",
+        f"- **Parametry:** `{w}×{h} px` @ `{fps:.2f} fps` | **Délka:** `{dur_str}` ({result.get('duration_sec', 0.0):.1f} s)",
+        f"- **Model:** `{model}` (`{result.get('backend', '')}`)",
+        f"- **Události:** `{len(events)}` | **Detekované střihy:** `{len(cuts)}` | **Audio segmenty:** `{len(audio_segs)}`",
+    ]
+    if cuts:
+        lines.append(f"- **Časy střihů (Scene Cuts):** {', '.join(format_tc_mmss(c) for c in cuts[:40])}")
+
+    lines.append("")
+    lines.append("## 👁️ Vizuální časová osa (Co se děje a nachází v obraze)")
+    lines.append("")
+
+    if not events:
+        lines.append("*(Nebyly rozpoznány žádné vizuální události.)*")
+    else:
+        for ev in events:
+            tc = f"[{ev['start_tc']} - {ev['end_tc']}]"
+            meta_bits = []
+            if ev.get("shot"):
+                meta_bits.append(f"Záběr: {ev['shot']}")
+            if ev.get("objects"):
+                meta_bits.append(f"Objekty: {', '.join(ev['objects'])}")
+            if ev.get("ocr"):
+                meta_bits.append(f"OCR: „{ev['ocr']}“")
+            suffix = f"  \n  *({' | '.join(meta_bits)})*" if meta_bits else ""
+            lines.append(f"- **{tc}** {ev['description']}{suffix}")
+
+    if audio_segs:
+        lines.append("")
+        lines.append("## 🎙️ Sjednocená multimodální časová osa (Obraz + Zvuk pro AI střih)")
+        lines.append("")
+        merged = merge_visual_and_audio_timeline(events, audio_segs)
+        for item in merged:
+            tag = "👁️ OBRAZ" if item["type"] == "visual" else "🎙️ ŘEČ"
+            lines.append(f"- `[{item['start_tc']} - {item['end_tc']}]` **{tag}:** {item['text']}")
+
+    return "\n".join(lines) + "\n"
+
+
+def video_log_to_srt(result: Dict[str, Any]) -> str:
+    """Vygeneruje standardní .SRT titulkový soubor s vizuálním popisem (pro rychlou kontrolu v DaVinci / VLC)."""
+    events = result.get("events") or []
+    blocks: List[str] = []
+    idx = 1
+    for ev in events:
+        desc = (ev.get("description") or "").strip()
+        if not desc:
+            continue
+        s_ts = format_timestamp_srt(ev["start_sec"])
+        e_ts = format_timestamp_srt(max(ev["start_sec"] + 0.5, ev["end_sec"]))
+        blocks.append(f"{idx}\n{s_ts} --> {e_ts}\n{desc}")
+        idx += 1
+    return "\n\n".join(blocks) + ("\n" if blocks else "")
+
+
+def video_log_to_edl_markers(result: Dict[str, Any]) -> str:
+    """
+    Vygeneruje CMX 3600 EDL soubor s barevnými markery pro přímý import do DaVinci Resolve
+    (`Timeline -> Import -> Timeline Markers from EDL`).
+    Každá vizuální událost i detekovaný střih se zobrazí na časové ose DaVinci Resolve!
+    """
+    title = re.sub(r"[^A-Za-z0-9_\- ]", "_", Path(result.get("file_name", "VISUAL_LOG")).stem)[:48] or "VISUAL_LOG"
+    fps = float(result.get("fps") or 30.0)
+    events = result.get("events") or []
+
+    lines = [
+        f"TITLE: {title}_VISUAL_MARKERS",
+        "FCM: NON-DROP FRAME",
+        "",
+    ]
+    for idx, ev in enumerate(events, start=1):
+        s_sec = float(ev["start_sec"])
+        e_sec = max(s_sec + (1.0 / max(1.0, fps)), float(ev["end_sec"]))
+        # DaVinci Resolve timeline obvykle začíná v 01:00:00:00 (pro kompatibilitu s Timeline Markers)
+        tc_in = format_smpte_tc(s_sec, fps)
+        tc_out = format_smpte_tc(s_sec + (1.0 / max(1.0, fps)), fps)
+        dur_frames = max(1, int(round((e_sec - s_sec) * fps)))
+        # Zkrátit a vyčistit popis pro EDL marker komentář
+        marker_name = ev["description"].replace("\n", " ").replace("|", "/").strip()[:120]
+        note_bits = []
+        if ev.get("shot"):
+            note_bits.append(f"Shot: {ev['shot']}")
+        if ev.get("ocr"):
+            note_bits.append(f"OCR: {ev['ocr']}")
+        note_str = (" | " + " ; ".join(note_bits)) if note_bits else ""
+        full_note = (ev["description"].replace("\n", " ").replace("|", "/") + note_str)[:280]
+
+        lines.append(f"{idx:03d}  001      V     C        {tc_in} {tc_out} {tc_in} {tc_out}")
+        lines.append(f" {full_note} |C:ResolveColorBlue |M:{marker_name} |D:{dur_frames}")
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+def save_video_visual_log(
+    result: Dict[str, Any],
+    output_dir: Optional[str] = None,
+    save_json: bool = True,
+    save_md: bool = True,
+    save_srt: bool = True,
+    save_edl: bool = True,
+) -> Dict[str, str]:
+    """Uloží vizuální log pro jedno video ve zvolených formátech vedle videa nebo do `output_dir`."""
+    video_path = result.get("file_path", "")
+    target_dir = output_dir if (output_dir and os.path.isdir(output_dir)) else (
+        os.path.dirname(video_path) if video_path else os.getcwd()
+    )
+    os.makedirs(target_dir, exist_ok=True)
+    stem = Path(video_path).stem if video_path else Path(result.get("file_name", "video")).stem
+
+    saved: Dict[str, str] = {}
+    if save_json:
+        p_json = os.path.join(target_dir, f"{stem}.visual_log.json")
+        with open(p_json, "w", encoding="utf-8") as f:
+            json.dump(result, f, indent=2, ensure_ascii=False)
+        saved["json"] = p_json
+
+    if save_md:
+        p_md = os.path.join(target_dir, f"{stem}.visual_log.md")
+        with open(p_md, "w", encoding="utf-8") as f:
+            f.write(video_log_to_markdown(result))
+        saved["md"] = p_md
+
+    if save_srt:
+        p_srt = os.path.join(target_dir, f"{stem}.visual_log.srt")
+        with open(p_srt, "w", encoding="utf-8") as f:
+            f.write(video_log_to_srt(result))
+        saved["srt"] = p_srt
+
+    if save_edl:
+        p_edl = os.path.join(target_dir, f"{stem}.markers.edl")
+        with open(p_edl, "w", encoding="utf-8") as f:
+            f.write(video_log_to_edl_markers(result))
+        saved["edl"] = p_edl
+
+    return saved
+
+
+def save_batch_master_index(
+    results: List[Dict[str, Any]],
+    output_dir: str,
+) -> Dict[str, str]:
+    """
+    Vytvoří sjednocený Master Index pro celou složku videí (`_AI_EDITING_MASTER_INDEX.json` + `.md`),
+    který lze rovnou předat AI video editing agentovi pro výběr záběrů a střihovou skladbu.
+    """
+    os.makedirs(output_dir, exist_ok=True)
+    total_dur = sum(float(r.get("duration_sec") or 0.0) for r in results)
+    total_events = sum(len(r.get("events") or []) for r in results)
+
+    master_obj = {
+        "schema_version": "1.0",
+        "generated_by": "Bionic Media & Audio Studio — Visual AI Logger",
+        "video_count": len(results),
+        "total_duration_sec": round(total_dur, 2),
+        "total_events": total_events,
+        "videos": results,
+    }
+    p_json = os.path.join(output_dir, "_AI_EDITING_MASTER_INDEX.json")
+    with open(p_json, "w", encoding="utf-8") as f:
+        json.dump(master_obj, f, indent=2, ensure_ascii=False)
+
+    md_lines = [
+        "# 🎬 AI Video Editing — Master Visual Index",
+        "",
+        f"- **Počet analyzovaných videí:** `{len(results)}`",
+        f"- **Celková stopáž:** `{format_tc_mmss(total_dur)}` ({total_dur:.1f} s)",
+        f"- **Celkem vizuálních událostí:** `{total_events}`",
+        "",
+        "---",
+        "",
+    ]
+    for r in results:
+        md_lines.append(video_log_to_markdown(r))
+        md_lines.append("---\n")
+
+    p_md = os.path.join(output_dir, "_AI_EDITING_MASTER_INDEX.md")
+    with open(p_md, "w", encoding="utf-8") as f:
+        f.write("\n".join(md_lines))
+
+    return {"json": p_json, "md": p_md}
+
+
+# ==============================================================================
+# 7. ORCHESTRÁTOR ANALÝZY JEDNOHO VIDEA & CELÉ SLOŽKY VIDEÍ
+# ==============================================================================
+
+def collect_videos_from_folder(folder_path: str, recursive: bool = True) -> List[str]:
+    """Najde a abecedně seřadí všechna podporovaná videa ve složce (volitelně včetně podsložek)."""
+    if not folder_path or not os.path.isdir(folder_path):
+        return []
+    found: List[str] = []
+    if recursive:
+        for root, dirs, files in os.walk(folder_path):
+            dirs.sort()
+            for fn in sorted(files):
+                if Path(fn).suffix.lower() in SUPPORTED_VIDEO_EXTS:
+                    found.append(os.path.join(root, fn))
+    else:
+        for fn in sorted(os.listdir(folder_path)):
+            full = os.path.join(folder_path, fn)
+            if os.path.isfile(full) and Path(fn).suffix.lower() in SUPPORTED_VIDEO_EXTS:
+                found.append(full)
+    return found
+
+
+def compute_analysis_windows(
+    duration_sec: float,
+    window_sec: float = 45.0,
+    overlap_sec: float = 2.0,
+) -> List[Tuple[float, float]]:
+    """
+    Rozdělí video na plynulá okna [start, end]:
+    - Videa kratší než `window_sec * 1.15` analyzuje v JEDINÉM celistvém průchodu (nejlepší globální kontext!).
+    - Delší videa rozseká na mírně se překrývající okna pro bezpečnou spotřebu VRAM.
+    """
+    dur = max(0.5, float(duration_sec))
+    win = max(10.0, float(window_sec))
+    ov = max(0.0, min(win * 0.25, float(overlap_sec)))
+
+    if dur <= win * 1.15:
+        return [(0.0, dur)]
+
+    windows: List[Tuple[float, float]] = []
+    cur = 0.0
+    step = max(5.0, win - ov)
+    while cur < dur:
+        end = min(dur, cur + win)
+        # Pokud by za koncem zbýval krátký ocásek (< 6 s), přilepit ho k tomuto oknu
+        if dur - end < 6.0:
+            end = dur
+        windows.append((round(cur, 2), round(end, 2)))
+        if end >= dur:
+            break
+        cur += step
+    return windows
+
+
+class VideoVisualAnalyzer:
+    """
+    Hlavní řídicí třída pro vizuální analýzu jednoho videa nebo celé složky videí
+    pomocí lokálního modelu `CapRL-Video-4B` nebo `Qwen3-VL`.
+    """
+
+    def __init__(self, cache_dir: Optional[str] = None):
+        self.hf_backend = LocalTransformersVLMBackend(cache_dir=cache_dir)
+        self.api_backend = OpenAIVisionServerBackend()
+
+    def unload_local_model(self):
+        self.hf_backend.unload()
+
+    def analyze_video(
+        self,
+        video_path: str,
+        backend_type: str = BACKEND_HF_LOCAL,
+        model_id: str = "internlm/CapRL-Video-4B",
+        api_base_url: Optional[str] = None,
+        precision: str = "auto",
+        prompt_mode: str = PROMPT_MODE_AI_EDITING,
+        output_language: str = "cs",
+        sample_fps: float = 1.0,
+        window_sec: float = 45.0,
+        max_side: int = 560,
+        max_frames_per_window: int = 44,
+        detect_cuts: bool = True,
+        custom_focus: str = "",
+        include_audio_transcript: bool = False,
+        transcriber: Any = None,
+        whisper_model: str = "Bionic Studio: whisper-large-v3-turbo (Lokální model - bez stahování)",
+        whisper_device: str = "GPU - NVIDIA CUDA (FP16)",
+        whisper_lang: str = "Auto (Automatická detekce)",
+        progress_callback: Optional[Callable[[float, str], None]] = None,
+        event_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Dict[str, Any]:
+        if not os.path.isfile(video_path):
+            raise FileNotFoundError(f"Video nebylo nalezeno: {video_path}")
+
+        t0 = time.time()
+        fname = os.path.basename(video_path)
+
+        if progress_callback:
+            progress_callback(0.02, f"Načítám metadata videa {fname}...")
+
+        info = probe_media_info(video_path)
+        if not info.get("has_video"):
+            raise RuntimeError(f"Soubor '{fname}' neobsahuje video stopu.")
+
+        duration_sec = float(info.get("duration_sec") or 0.0)
+        if duration_sec <= 0:
+            duration_sec = 10.0
+
+        scene_cuts: List[float] = []
+        if detect_cuts:
+            if progress_callback:
+                progress_callback(0.06, f"Detekuji střihy kamery (Scene Cuts) u {fname}...")
+            scene_cuts = detect_scene_cuts(video_path, cancel_event=cancel_event)
+
+        if cancel_event and cancel_event.is_set():
+            raise RuntimeError("Vizuální analýza byla zrušena uživatelem.")
+
+        # Volitelný audio přepis přes Whisper Turbo (multimodální log Obraz + Zvuk)
+        audio_segments: List[Dict[str, Any]] = []
+        if include_audio_transcript and info.get("has_audio") and transcriber is not None:
+            if progress_callback:
+                progress_callback(0.10, f"Přepisuji zvukovou stopu (Whisper Turbo) pro {fname}...")
+            try:
+                tr_res = transcriber.transcribe(
+                    media_path=video_path,
+                    model_size=whisper_model,
+                    language=whisper_lang,
+                    device_preference=whisper_device,
+                    word_timestamps=False,
+                    enhance_speech=True,
+                    anti_hallucination=True,
+                    cancel_event=cancel_event,
+                )
+                audio_segments = [
+                    {
+                        "start": round(float(s["start"]), 2),
+                        "end": round(float(s["end"]), 2),
+                        "text": s["text"],
+                    }
+                    for s in tr_res.segments
+                    if (s.get("text") or "").strip()
+                ]
+            except Exception as audio_err:
+                if cancel_event and cancel_event.is_set():
+                    raise
+                audio_segments = [{"start": 0.0, "end": 0.0, "text": f"[Chyba audio přepisu: {audio_err}]"}]
+
+        if backend_type == BACKEND_OPENAI_SERVER:
+            if api_base_url:
+                self.api_backend.base_url = api_base_url.rstrip("/")
+            # Pro OpenAI API server držíme menší max_frames_per_window, aby nepřetekl kontext GGUF serveru
+            eff_max_frames = min(max_frames_per_window, 24)
+        else:
+            eff_max_frames = max_frames_per_window
+
+        windows = compute_analysis_windows(duration_sec, window_sec=window_sec, overlap_sec=2.0)
+        all_events: List[Dict[str, Any]] = []
+        raw_window_outputs: List[Dict[str, Any]] = []
+        used_model_name = resolve_vision_model_id(model_id)
+        prev_context = ""
+
+        num_win = len(windows)
+        for w_idx, (w_start, w_end) in enumerate(windows):
+            if cancel_event and cancel_event.is_set():
+                raise RuntimeError("Vizuální analýza byla zrušena uživatelem.")
+
+            base_frac = 0.14 + 0.82 * (w_idx / max(1, num_win))
+            if progress_callback:
+                progress_callback(
+                    base_frac,
+                    f"Extrahuji snímky {fname} — okno {w_idx + 1}/{num_win} "
+                    f"[{format_tc_mmss(w_start)} - {format_tc_mmss(w_end)}]...",
+                )
+
+            frames, eff_fps = extract_video_frames_for_window(
+                video_path=video_path,
+                start_sec=w_start,
+                end_sec=w_end,
+                sample_fps=sample_fps,
+                max_side=max_side,
+                max_frames=eff_max_frames,
+            )
+            if not frames:
+                continue
+
+            win_cuts = [c for c in scene_cuts if w_start <= c <= w_end]
+            prompt = build_visual_analysis_prompt(
+                prompt_mode=prompt_mode,
+                output_language=output_language,
+                window_start_sec=w_start,
+                window_end_sec=w_end,
+                total_duration_sec=duration_sec,
+                custom_focus=custom_focus,
+                previous_context=prev_context,
+                scene_cuts_in_window=win_cuts,
+            )
+
+            if progress_callback:
+                progress_callback(
+                    min(0.95, base_frac + 0.40 / max(1, num_win)),
+                    f"👁️ {used_model_name} analyzuje {len(frames)} snímků "
+                    f"[{format_tc_mmss(w_start)} - {format_tc_mmss(w_end)}] ({w_idx + 1}/{num_win})...",
+                )
+
+            if backend_type == BACKEND_OPENAI_SERVER:
+                raw_reply, used_model_name = self.api_backend.describe_window(
+                    frames=frames,
+                    prompt=prompt,
+                    model_id=model_id,
+                )
+            else:
+                raw_reply, used_model_name = self.hf_backend.describe_window(
+                    frames=frames,
+                    prompt=prompt,
+                    model_id=used_model_name,
+                    precision=precision,
+                    sample_fps=eff_fps,
+                    window_duration_sec=max(0.5, w_end - w_start),
+                    progress_callback=progress_callback,
+                )
+
+            parsed_events = parse_timestamped_visual_events(
+                raw_text=raw_reply,
+                window_start_sec=w_start,
+                window_end_sec=w_end,
+                total_duration_sec=duration_sec,
+            )
+            raw_window_outputs.append({
+                "window_start": w_start,
+                "window_end": w_end,
+                "frame_count": len(frames),
+                "raw_text": raw_reply,
+            })
+
+            for ev in parsed_events:
+                all_events.append(ev)
+                if event_callback:
+                    event_callback(ev)
+
+            if parsed_events:
+                prev_context = " ".join(ev["description"] for ev in parsed_events[-2:])
+
+        final_events = deduplicate_window_events(all_events)
+        elapsed = round(time.time() - t0, 2)
+
+        result: Dict[str, Any] = {
+            "file_name": fname,
+            "file_path": os.path.abspath(video_path),
+            "duration_sec": round(duration_sec, 2),
+            "duration_tc": format_tc_mmss(duration_sec),
+            "width": int(info.get("width") or 0),
+            "height": int(info.get("height") or 0),
+            "fps": round(float(info.get("fps") or 30.0), 3),
+            "rotation": int(info.get("rotation") or 0),
+            "backend": backend_type,
+            "model": used_model_name,
+            "prompt_mode": prompt_mode,
+            "output_language": output_language,
+            "sample_fps": float(sample_fps),
+            "elapsed_sec": elapsed,
+            "scene_cuts": scene_cuts,
+            "events": final_events,
+            "audio_transcript": audio_segments,
+            "raw_windows": raw_window_outputs,
+        }
+
+        if progress_callback:
+            progress_callback(
+                1.0,
+                f"✅ {fname}: rozpoznáno {len(final_events)} vizuálních událostí a {len(scene_cuts)} střihů ({elapsed} s).",
+            )
+        return result
+
+    def analyze_batch(
+        self,
+        video_paths: List[str],
+        output_dir: Optional[str] = None,
+        skip_existing: bool = True,
+        auto_save: bool = True,
+        save_formats: Tuple[str, ...] = ("json", "md", "srt", "edl"),
+        progress_callback: Optional[Callable[[float, str], None]] = None,
+        video_done_callback: Optional[Callable[[int, int, Dict[str, Any], bool], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+        **analyze_kwargs,
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, str], List[str]]:
+        """
+        Zpracuje dávku videí (např. celou složku záběrů z kamery):
+        - Podporuje přeskakování již dříve analyzovaných videí (`skip_existing=True` -> načte existující `.visual_log.json`)
+        - Průběžně ukládá výsledky po každém videu (odolné vůči přerušení!)
+        - Na závěr vygeneruje `_AI_EDITING_MASTER_INDEX.json` a `_AI_EDITING_MASTER_INDEX.md`.
+        Vrací (results, master_index_paths, errors).
+        """
+        results: List[Dict[str, Any]] = []
+        errors: List[str] = []
+        total = len(video_paths)
+        if total == 0:
+            return [], {}, ["Nebyly nalezeny žádné video soubory ke zpracování."]
+
+        for idx, vpath in enumerate(video_paths, start=1):
+            if cancel_event and cancel_event.is_set():
+                break
+
+            fname = os.path.basename(vpath)
+            target_dir = output_dir if (output_dir and os.path.isdir(output_dir)) else os.path.dirname(vpath)
+            existing_json = os.path.join(target_dir, f"{Path(vpath).stem}.visual_log.json")
+
+            # Resume: přeskočit video, pokud už jeho .visual_log.json existuje a je platný
+            if skip_existing and os.path.isfile(existing_json):
+                try:
+                    with open(existing_json, "r", encoding="utf-8") as f:
+                        cached_res = json.load(f)
+                    if isinstance(cached_res, dict) and "events" in cached_res:
+                        results.append(cached_res)
+                        if progress_callback:
+                            progress_callback(idx / total, f"[{idx}/{total}] ⏭️ Přeskočeno (již hotovo): {fname}")
+                        if video_done_callback:
+                            video_done_callback(idx, total, cached_res, True)
+                        continue
+                except Exception:
+                    pass
+
+            def _per_video_prog(frac: float, msg: str, i=idx, fn=fname):
+                overall = ((i - 1) + frac) / total
+                if progress_callback:
+                    progress_callback(overall, f"[{i}/{total}] {fn} — {msg}")
+
+            try:
+                res = self.analyze_video(
+                    video_path=vpath,
+                    progress_callback=_per_video_prog,
+                    cancel_event=cancel_event,
+                    **analyze_kwargs,
+                )
+                if auto_save:
+                    saved_paths = save_video_visual_log(
+                        res,
+                        output_dir=target_dir,
+                        save_json=("json" in save_formats),
+                        save_md=("md" in save_formats),
+                        save_srt=("srt" in save_formats),
+                        save_edl=("edl" in save_formats),
+                    )
+                    res["saved_files"] = saved_paths
+                results.append(res)
+                if video_done_callback:
+                    video_done_callback(idx, total, res, False)
+            except Exception as e:
+                if cancel_event and cancel_event.is_set():
+                    break
+                errors.append(f"{fname}: {e}")
+
+        master_paths: Dict[str, str] = {}
+        if auto_save and results and len(video_paths) >= 1:
+            master_dir = output_dir if (output_dir and os.path.isdir(output_dir)) else os.path.dirname(video_paths[0])
+            if len(results) > 1 or output_dir:
+                master_paths = save_batch_master_index(results, master_dir)
+
+        return results, master_paths, errors

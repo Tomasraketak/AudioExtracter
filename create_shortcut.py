@@ -6,7 +6,7 @@ from pathlib import Path
 def create_desktop_shortcut():
     app_dir = os.path.dirname(os.path.abspath(__file__))
     pythonw_exe = os.path.join(app_dir, ".venv", "Scripts", "pythonw.exe")
-    app_py = os.path.join(app_dir, "app.py")
+    launcher_py = os.path.join(app_dir, "update_and_launch.py")
     icon_path = os.path.join(app_dir, "app_icon.ico")
 
     # Vygenerovat ikonu pokud ještě neexistuje
@@ -23,9 +23,9 @@ $lnkPath = Join-Path $desktop 'Bionic Media & Audio Studio.lnk'
 $wsh = New-Object -ComObject WScript.Shell
 $shortcut = $wsh.CreateShortcut($lnkPath)
 $shortcut.TargetPath = '{pythonw_exe}'
-$shortcut.Arguments = '"{app_py}"'
+$shortcut.Arguments = '"{launcher_py}"'
 $shortcut.WorkingDirectory = '{app_dir}'
-$shortcut.Description = 'Extrakce audia, konverze MP4/MOV/AAC/MP3 a AI Prepis (Bionic Studio)'
+$shortcut.Description = 'Bionic Media & Audio Studio (Auto-Update z GitHubu + AI Titulky, Reels, CapRL-Video-4B & Qwen3-VL)'
 if (Test-Path '{icon_path}') {{
     $shortcut.IconLocation = '{icon_path},0'
 }}

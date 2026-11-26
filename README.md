@@ -6,24 +6,31 @@ Moderní, plně lokální desktopová aplikace s grafickým rozhraním (GUI) pro
 3. **Stahování YouTube videí a audia podle odkazu** přímo do formátů `MP4`, `MOV`, `MKV`, `MP3`, `AAC` nebo `WAV` s automatickým přidáním do fronty.
 4. **Lokální AI přepis audia a videa (Speech-to-Text)** pomocí **Faster-Whisper** s přímým využitím tvého modelu v **Bionic Studiu** na **NVIDIA GeForce RTX 5060 Ti (16 GB VRAM)** a vícejádrovém procesoru **AMD Ryzen 9600**.
 5. **Propojení s Bionic Studiem / LM Studiem** přes lokální API pro okamžité shrnutí přepisů, vytváření poznámek, akčních bodů a překladů.
+6. **👁️ Lokální Vizuální AI Log pro AI Video Editing (`CapRL-Video-4B` & `Qwen3-VL`)** — podrobný timestampovaný přepis toho, co se v jednom videu nebo celé složce záběrů vizuálně děje a nachází (osoby, akce, záběry, kamera, objekty, OCR, detekce střihů + volitelně zvuk z Whisperu) s exporty do `.JSON`, `.MD`, `.SRT`, **DaVinci Resolve `.EDL` Timeline Markerů** a `_AI_EDITING_MASTER_INDEX`.
 
 ---
 
-## ⚡ Instalace a spuštění jedním příkazem (včetně zástupce na Ploše)
+## ⚡ Instalace a Auto-Update zástupce na Ploše jedním CMD příkazem
 
-Otevřete **Příkazový řádek (CMD)** a vložte tento jediný příkaz:
+Otevřete **Příkazový řádek (CMD)** a vložte tento jediný příkaz (nainstaluje kompletně celý program včetně lokálního Vision AI pro `CapRL-Video-4B` & `Qwen3-VL`, vytvoří **auto-update zástupce na Ploše** a rovnou program spustí):
 
 ```cmd
-cd /d "c:\Projekty\AudioExtracter\AudioExtracter" && call setup.bat
+cd /d "%USERPROFILE%" && (if exist "AudioExtracter\.git" (cd /d "AudioExtracter" && git pull origin main) else (git clone https://github.com/Tomasraketak/AudioExtracter.git && cd /d "AudioExtracter")) && call setup.bat --with-vision
 ```
 
+> **Pokud už repozitář máte stažený ve vlastní složce** (např. `c:\Projekty\AudioExtracter\AudioExtracter`), stačí v ní spustit:
+> ```cmd
+> cd /d "c:\Projekty\AudioExtracter\AudioExtracter" && git pull origin main && call setup.bat --with-vision
+> ```
+> *(Chcete-li jen rychlou základní instalaci bez PyTorch/Transformers pro přímý HF GPU běh, vynechte přepínač `--with-vision` — Vision AI přes Bionic Studio / LM Studio funguje i bez něj.)*
+
 ### Co tento příkaz automaticky udělá?
-1. Vytvoří izolované Python prostředí (`.venv`).
-2. Nainstaluje veškeré potřebné knihovny, **přibalený FFmpeg engine** (nemusíte nic instalovat ručně do Windows) a **NVIDIA CUDA 12** knihovny pro vaši RTX 5060 Ti.
-3. Vygeneruje ikonu aplikace (`app_icon.ico`) a **automaticky vytvoří zástupce `Bionic Media & Audio Studio` přímo na vaší Ploše**.
+1. Stáhne nebo zaktualizuje nejnovější verzi projektu z větve `main` na GitHubu.
+2. Vytvoří izolované Python prostředí (`.venv`) a nainstaluje všechny knihovny, **přibalený FFmpeg engine**, **Faster-Whisper** a **PyTorch CUDA 12.8 + Transformers** pro lokální běh **`CapRL-Video-4B`** a **`Qwen3-VL`** na NVIDIA GPU (RTX 5060 Ti / 40xx / 30xx).
+3. Vygeneruje ikonu aplikace (`app_icon.ico`) a **vytvoří na vaší Ploše zástupce `Bionic Media & Audio Studio`**, který při **každém rozkliknutí automaticky zkontroluje a stáhne aktualizace z GitHubu** (včetně nových knihoven) a rovnou aplikaci otevře!
 4. Rovnou spustí samotnou aplikaci.
 
-> **Další spouštění:** Kdykoliv později už stačí poklepat na zástupce **Bionic Media & Audio Studio** na Ploše (nebo spustit soubor [`run.bat`](file:///c:/Projekty/AudioExtracter/AudioExtracter/run.bat)).
+> **Další spouštění:** Kdykoliv později už jen **rozkliknete zástupce `Bionic Media & Audio Studio` na Ploše** (nebo `run.bat`) — aplikace se sama tiše aktualizuje na nejnovější verzi z `main` a otevře se. Pokud jste offline, aktualizace se přeskočí a aplikace se ihned spustí.
 
 ---
 
@@ -115,15 +122,43 @@ Přejděte na záložku **🔥 Reels Titulky & Overlay (DaVinci)**:
 
 ---
 
+### 7. 👁️ Lokální Vizuální AI Log pro AI Video Editing (`CapRL-Video-4B` & `Qwen3-VL`)
+Přejděte na záložku **👁️ Vizuální Log (AI Editing)** — ideální příprava surových záběrů (B-roll / kamera / screencast) pro AI video editing a DaVinci Resolve:
+
+#### Dva 100 % lokální způsoby spuštění na vašem PC
+1. **🤗 Přímý lokální GPU režim (PyTorch + HuggingFace — `internlm/CapRL-Video-4B` & `Qwen/Qwen3-VL-4B / 8B / 2B`)** *(Doporučeno pro CapRL-Video-4B)*:
+   * Spusťte jednou jednoklikový instalátor **`setup_vision_ai.bat`** (doinstaluje do `.venv` PyTorch s CUDA 12.8 pro RTX 5060 Ti / RTX 30–50 + `transformers>=4.57.0` + `accelerate` + `bitsandbytes`).
+   * Vyberte model (např. **`internlm/CapRL-Video-4B`** nebo **`Qwen/Qwen3-VL-4B-Instruct`**) a přesnost (`Auto BF16` pro RTX 5060 Ti 16 GB nebo `4-bit NF4` pro úsporu VRAM). Váhy se jednou uloží lokálně do `models_cache/hf_vlm`.
+   * Využívá nativní Qwen3-VL video pipeline s `video_metadata` (temporal patch merging) a tlačítko **🧹 Uvolnit VRAM** pro okamžité vyčištění GPU paměti.
+2. **🖥️ Lokální API Server (Bionic Studio / LM Studio / Ollama / vLLM)** *(Funguje ihned bez instalace PyTorch!)*:
+   * Načtěte v Bionic Studiu / LM Studiu GGUF model `Qwen3-VL-4B-Instruct` nebo `Qwen3-VL-8B-Instruct` (případně spusťte lokální `vllm serve internlm/CapRL-Video-4B` nebo Ollamu) a zvolte engine **Lokální API Server**.
+
+#### Funkce pro AI Video Editing
+* **Jedno video, celá fronta nebo celá složka videí** (včetně podsložek) s podporou **Resume** (přeskočí již dříve zpracované klipy).
+* **3 specializované režimy promptu:** *AI Video Editing Log* (osoby, akce, typ záběru, kamera, objekty, OCR, střihová poznámka), *CapRL-Video-4B Oficiální Dense Prompt* a *Rychlý B-roll Index*.
+* **FFmpeg Scene Cut Detection** + **volitelné napojení na Whisper Turbo** (vytvoří sjednocenou multimodální časovou osu `👁️ OBRAZ` + `🎙️ ŘEČ`).
+* **Okamžité vyhledávání** napříč všemi analyzovanými záběry (např. vyhledání výrazu *„detail“*, *„produkt“*, *„úsměv“*).
+* **Exporty pro AI agenty i DaVinci Resolve:**
+  * `.visual_log.json` – strojově čitelný JSON (události, záběr, objekty, OCR, střihy, audio).
+  * `.visual_log.md` – přehledný Markdown k přímému vložení do AI střihače.
+  * `.visual_log.srt` – titulková stopa s popisem obrazu.
+  * `.markers.edl` – barevné **DaVinci Resolve Timeline Markery** (`Timeline -> Import -> Timeline Markers from EDL`).
+  * `_AI_EDITING_MASTER_INDEX.json` & `.md` – sjednocený katalog celé složky videí v jednom souboru!
+
+---
+
 ## 🗂️ Struktura projektu
 * `app.py` – Hlavní GUI aplikace (CustomTkinter + Drag & Drop + trvalé ukládání nastavení a presetů).
+* `vision_engine.py` – Lokální Vision AI jádro pro `CapRL-Video-4B` a `Qwen3-VL` (přímý PyTorch/Transformers GPU backend i OpenAI Vision API server, FFmpeg extrakce snímků & detekce střihů, normalizace timestampů, multimodální spojení s audiem a exporty `.JSON` / `.MD` / `.SRT` / DaVinci `.EDL` + Master Index složky).
 * `subtitle_processor.py` – Dedikované jádro pro zpracování titulků: anti-halucinační filtr, oprava BPE/interpunkce, lingvistické dělení bloků bez sirotků, `SequenceMatcher` zarovnání časů, slovník pojmů, SRT/VTT/ASS import/export a QA diagnostika.
 * `reels_engine.py` – Dávková kontextová korektura přes Gemma 4 12B QAT s guardraily a diffem, šablony vzhledu, bezchybný `.ASS` generátor, živý náhled se Safe Zone a DaVinci Resolve ProRes 4444 / qtrle / NVENC / x264 renderer.
 * `ai_engine.py` – Lokální Whisper přepis s hlasovou předúpravou, přesným ořezem, `initial_prompt`, uchováním jistoty slov a odolným Bionic Studio API klientem.
 * `gguf_whisper_loader.py` – Offline GGUF ➔ CTranslate2 konvertor s oficiálními kalibrovanými alignment heads pro `whisper-large-v3-turbo` a automatickou opravou existující cache.
 * `media_engine.py` – FFmpeg jádro s reálným ověřením NVENC, detekcí FPS a rotace videa, dynamickou detekcí GPU a bezpečným ukončováním procesů.
 * `youtube_engine.py` – Modul pro stahování YouTube videí a audia (`MP4`, `MOV`, `MKV`, `MP3`, `AAC`, `WAV`) s NVENC/x264 fallbackem.
-* `tests/` – Automatizovaná testovací sada (`pytest`) ověřující časování, anti-halucinační filtr, zarovnání slov, Gemma guardraily, ASS/SRT/VTT generování i GGUF konfiguraci.
-* `setup.bat` & `run.bat` – Jednoklikový instalátor prostředí a rychlý spouštěč pro Windows.
-* `create_shortcut.py` & `generate_icon.py` – Generátor ikony a zástupce na Plochu Windows.
+* `tests/` – Automatizovaná testovací sada (`pytest`) ověřující titulkovou pipeline i Vision AI engine (`test_subtitle_pipeline.py`, `test_vision_engine.py`).
+* `setup.bat`, `setup_vision_ai.bat` & `run.bat` – Jednoklikový instalátor základu (s přepínačem `--with-vision` včetně GPU PyTorch+Transformers pro `CapRL-Video-4B` / `Qwen3-VL`) a rychlý auto-update spouštěč pro Windows.
+* `update_and_launch.py` – Auto-update spouštěč zástupce na Ploše (při každém kliknutí ověří a stáhne nejnovější `main` z GitHubu, při změně `requirements.txt` doinstaluje balíčky a otevře aplikaci).
+* `create_shortcut.py` & `generate_icon.py` – Generátor ikony a auto-update zástupce na Plochu Windows.
+
 

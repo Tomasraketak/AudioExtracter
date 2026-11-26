@@ -8,4 +8,4 @@ if not exist ".venv\Scripts\pythonw.exe" (
     exit /b
 )
 
-start "" "%~dp0.venv\Scripts\pythonw.exe" "%~dp0app.py"
+start "" "%~dp0.venv\Scripts\pythonw.exe" "%~dp0update_and_launch.py"
