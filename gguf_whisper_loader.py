@@ -5,7 +5,6 @@ import shutil
 import itertools
 from pathlib import Path
 from typing import Optional, Callable, Dict, Any, List, Tuple
-import numpy as np
 
 
 def find_local_bionic_whisper_gguf() -> Optional[str]:
@@ -32,6 +31,78 @@ def find_local_bionic_whisper_gguf() -> Optional[str]:
     return None
 
 
+# Oficiální kalibrované alignment_heads z OpenAI / CTranslate2 pro whisper-large-v3-turbo (4 decoder vrstvy, 20 hlav).
+# Použití všech 40 hlav z vrstev 2-3 degraduje přesnost word-level časových značek v DTW!
+OFFICIAL_TURBO_ALIGNMENT_HEADS: List[Tuple[int, int]] = [
+    (2, 4),
+    (2, 11),
+    (3, 3),
+    (3, 6),
+    (3, 11),
+    (3, 14),
+]
+
+# Oficiální seznam 88 potlačených řídicích a šumových tokenů pro Whisper v3 / large-v3-turbo
+OFFICIAL_WHISPER_V3_SUPPRESS_IDS: List[int] = [
+    1, 2, 7, 8, 9, 10, 14, 25, 26, 27, 28, 29, 31, 58, 59, 60, 61, 62, 63,
+    90, 91, 92, 93, 359, 503, 522, 542, 873, 893, 902, 918, 922, 931, 1350,
+    1853, 1982, 2460, 2627, 3246, 3253, 3268, 3536, 3846, 3961, 4183, 4667,
+    6585, 6647, 7273, 9061, 9383, 10428, 10929, 11938, 12033, 12331, 12562,
+    13793, 14157, 14635, 15265, 15618, 16553, 16604, 18362, 18956, 20075,
+    21675, 22520, 26130, 26161, 26435, 28279, 29464, 31650, 32302, 32470,
+    36865, 42863, 47425, 49870, 50254, 50258, 50359, 50360, 50361, 50362, 50363,
+]
+
+
+def get_recommended_alignment_heads(dec_layers: int, dec_heads: int) -> List[Tuple[int, int]]:
+    """Vrátí kalibrované alignment_heads pro danou architekturu Whisper decoderu."""
+    if dec_layers == 4 and dec_heads == 20:
+        return list(OFFICIAL_TURBO_ALIGNMENT_HEADS)
+    return list(itertools.product(range(dec_layers // 2, dec_layers), range(dec_heads)))
+
+
+def patch_ct2_config_if_needed(output_dir: str) -> bool:
+    """
+    Opraví již dříve převedený config.json v models_cache, pokud obsahuje
+    starou neoptimální 40-hlavou masku pro large-v3-turbo nebo prázdné suppress_ids.
+    Nevyžaduje znovupřevod 1.6GB model.bin!
+    Vrací True, pokud byl config.json upraven.
+    """
+    cfg_path = os.path.join(output_dir, "config.json")
+    if not os.path.isfile(cfg_path):
+        return False
+    try:
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+
+        changed = False
+        heads = cfg.get("alignment_heads")
+        # Stará chybná konfigurace generovala přesně všech 40 párů [2..3, 0..19]
+        if isinstance(heads, list) and len(heads) == 40:
+            layers_present = {h[0] for h in heads if isinstance(h, list) and len(h) == 2}
+            if layers_present == {2, 3}:
+                cfg["alignment_heads"] = [[l, h] for l, h in OFFICIAL_TURBO_ALIGNMENT_HEADS]
+                changed = True
+
+        suppress = cfg.get("suppress_ids")
+        if not suppress:
+            cfg["suppress_ids"] = list(OFFICIAL_WHISPER_V3_SUPPRESS_IDS)
+            changed = True
+
+        if not cfg.get("suppress_ids_begin"):
+            cfg["suppress_ids_begin"] = [220, 50257]
+            changed = True
+
+        if changed:
+            tmp_cfg = cfg_path + ".tmp"
+            with open(tmp_cfg, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, indent=2)
+            os.replace(tmp_cfg, cfg_path)
+        return changed
+    except Exception:
+        return False
+
+
 class GGUFWhisperReader:
     """Čtečka metadat a tenzorů ze souboru Whisper GGUF (podporuje F32, F16 a Q8_0)."""
 
@@ -52,23 +123,31 @@ class GGUFWhisperReader:
         return self.f.read(n).decode("utf-8", errors="replace")
 
     def _read_val(self, vtype: int) -> Any:
-        if vtype == 8:
+        if vtype == 8:  # STRING
             return self._read_str()
-        if vtype in (0, 1, 7):
+        if vtype == 0:  # UINT8
             return struct.unpack("<B", self.f.read(1))[0]
-        if vtype in (2, 3):
+        if vtype == 1:  # INT8
+            return struct.unpack("<b", self.f.read(1))[0]
+        if vtype == 2:  # UINT16
             return struct.unpack("<H", self.f.read(2))[0]
-        if vtype == 4:
+        if vtype == 3:  # INT16
+            return struct.unpack("<h", self.f.read(2))[0]
+        if vtype == 4:  # UINT32
             return struct.unpack("<I", self.f.read(4))[0]
-        if vtype == 5:
+        if vtype == 5:  # INT32
             return struct.unpack("<i", self.f.read(4))[0]
-        if vtype == 6:
+        if vtype == 6:  # FLOAT32
             return struct.unpack("<f", self.f.read(4))[0]
-        if vtype in (10, 11):
+        if vtype == 7:  # BOOL
+            return struct.unpack("<?", self.f.read(1))[0]
+        if vtype == 10:  # UINT64
             return struct.unpack("<Q", self.f.read(8))[0]
-        if vtype == 12:
+        if vtype == 11:  # INT64
+            return struct.unpack("<q", self.f.read(8))[0]
+        if vtype == 12:  # FLOAT64
             return struct.unpack("<d", self.f.read(8))[0]
-        if vtype == 9:
+        if vtype == 9:  # ARRAY
             at, al = struct.unpack("<IQ", self.f.read(12))
             return [self._read_val(at) for _ in range(al)]
         raise ValueError(f"Nepodporovaný GGUF metadata typ: {vtype}")
@@ -95,7 +174,8 @@ class GGUFWhisperReader:
         alignment = self.metadata.get("general.alignment", 32)
         self.data_start = (pos + alignment - 1) // alignment * alignment
 
-    def read_tensor_f32(self, name: str) -> np.ndarray:
+    def read_tensor_f32(self, name: str):
+        import numpy as np
         if name not in self.tensors:
             raise KeyError(f"Tenzor '{name}' nebyl v GGUF souboru nalezen.")
         dims, ttype, offset = self.tensors[name]
@@ -129,11 +209,13 @@ def convert_bionic_gguf_to_ct2(
     """
     Převede lokální Bionic Studio Whisper GGUF model (100% offline, bez jakéhokoliv stahování z internetu)
     do CTranslate2 adresáře pro okamžitou GPU/CPU akceleraci.
+    Pokud již převedený model existuje, automaticky zkontroluje a opraví alignment_heads a suppress_ids.
     """
     model_bin = os.path.join(output_dir, "model.bin")
     tok_json = os.path.join(output_dir, "tokenizer.json")
     preproc_json = os.path.join(output_dir, "preprocessor_config.json")
     if os.path.isfile(model_bin) and os.path.isfile(tok_json) and os.path.isfile(preproc_json):
+        patch_ct2_config_if_needed(output_dir)
         return output_dir
 
     from ctranslate2.specs import whisper_spec, common_spec
@@ -256,17 +338,16 @@ def convert_bionic_gguf_to_ct2(
         spec.register_vocabulary(tokens)
 
         config = spec.get_default_config()
-        config.suppress_ids = [int(x) for x in meta.get("stt.whisper.suppress_tokens", [])]
+        meta_suppress = [int(x) for x in meta.get("stt.whisper.suppress_tokens", [])]
+        config.suppress_ids = meta_suppress if meta_suppress else list(OFFICIAL_WHISPER_V3_SUPPRESS_IDS)
         config.suppress_ids_begin = [int(x) for x in meta.get("stt.whisper.begin_suppress_tokens", [220, 50257])]
         # Jazykové tokeny 50259..50358 (100 jazyků)
         config.lang_ids = list(range(50259, 50359))
-        config.alignment_heads = list(
-            itertools.product(range(dec_layers // 2, dec_layers), range(dec_heads))
-        )
+        config.alignment_heads = get_recommended_alignment_heads(dec_layers, dec_heads)
         spec._config = config
 
         if progress_callback:
-            progress_callback(0.75, "Optimalizuji tenzory pro RTX 5060 Ti (FP16)...")
+            progress_callback(0.75, "Optimalizuji tenzory pro GPU (FP16)...")
 
         spec.validate()
         spec.optimize(quantization=quantization)

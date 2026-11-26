@@ -66,71 +66,64 @@ Přejděte na záložku **📥 YouTube Stahovač (MP4 / MOV)**:
 ---
 
 ### 4. Lokální AI Přepis audia a videa (přímo z modelu v Bionic Studiu – bez stahování!)
-Přejděte na třetí záložku **🤖 AI Přepis & Bionic Studio**:
+Přejděte na záložku **🤖 AI Přepis & Bionic Studio**:
 1. Vyberte vlevo video nebo audio soubor.
 2. Zvolte **AI Model**:
-   * `Bionic Studio: whisper-large-v3-turbo (Lokální model - bez stahování)` *(Výchozí)* – aplikace automaticky najde váš již stažený model v Bionic Studiu (`~/.lmstudio/models/handy-computer/whisper-large-v3-turbo-gguf/whisper-large-v3-turbo-Q8_0.gguf`) a spustí jej přímo na vaší **RTX 5060 Ti (16 GB VRAM)** v režimu `float16` za pomocí CUDA knihoven z Bionic Studia **100% offline bez stahování z internetu**.
-3. Zvolte **Jazyk audia** (`Auto`, `Čeština`, `Angličtina`...) a **Výpočetní jednotku** (`GPU - NVIDIA CUDA` nebo `CPU - AMD Ryzen 9600`).
-4. Klikněte na **🎙️ Spustit AI Přepis**.
-5. Přepis naskakuje živě po větách přímo do textového editoru. Následně ho můžete jedním kliknutím:
-   * Zkopírovat do schránky (`📋 Kopírovat text`)
-   * Uložit jako čistý text (`💾 Uložit .TXT`)
-   * Uložit jako časované titulky k videu (`🎬 Uložit titulky .SRT` nebo `🌐 Uložit .VTT`)
+   * `Bionic Studio: whisper-large-v3-turbo (Lokální model - bez stahování)` *(Výchozí)* – aplikace automaticky najde váš již stažený model v Bionic Studiu (`~/.lmstudio/models/handy-computer/whisper-large-v3-turbo-gguf/whisper-large-v3-turbo-Q8_0.gguf`), nastaví **oficiální 6 kalibrovaných alignment heads OpenAI** a **88 potlačených tokenů** (včetně automatické opravy již existující cache!) a spustí jej v režimu `float16` **100% offline bez stahování z internetu**.
+3. Přepis automaticky používá:
+   * **Hlasovou předúpravu** (`highpass 80 Hz`, `lowpass 7.8 kHz`, `dynaudnorm`),
+   * **Slovník pojmů (Glossary)** jako `initial_prompt` přímo pro Whisper,
+   * **Anti-halucinační filtr** (laděné Silero VAD, `hallucination_silence_threshold`, detekce opakovacích smyček a fantomových titulkových frází).
+4. Přepis naskakuje živě do textového editoru. Následně ho můžete jedním kliknutím:
+   * Zkopírovat (`📋 Kopírovat`), uložit jako `.TXT`, `.SRT`, `.VTT`
+   * **🔥 Poslat do Reels Titulků** (přenese přepis včetně přesného word-level časování rovnou do editoru Reels!)
 
 ---
 
 ### 5. Propojení s Bionic Studiem / LM Studiem
 Aplikace obsahuje přímého klienta pro lokální AI server **Bionic Studio / LM Studio**:
-1. Aplikace si **automaticky načte port vašeho běžícího Bionic Studia** ze souboru `~/.lmstudio/apps/bionic/.internal/http-server-config.json` (např. `http://localhost:1235/v1` nebo `1234`).
-2. V naší aplikaci na záložce **🤖 AI Přepis & Bionic Studio** uvidíte rovnou stav 🟢 **Připojeno (google/gemma-4-12b-qat + Whisper Turbo nalezen)**.
-3. Vyberte z roletky **AI Úkol** (např. *Vytvoř strukturované shrnutí*, *Uprav přepis do čtivého článku*, *Vypiš úkoly Action Items*, *Přelož přepis*) a klikněte na **✨ Zpracovat v Bionic Studiu**.
+1. Aplikace si **automaticky načte port vašeho běžícího Bionic Studia** ze souboru `~/.lmstudio/apps/bionic/.internal/http-server-config.json` (např. `http://localhost:1235/v1` nebo `1234`) a načte seznam dostupných LLM modelů do výběrové roletky.
+2. Vyberte z roletky **AI Úkol** (např. *Shrnutí*, *Oprava přeslechů se zachováním anglicismů*, *Článek*, *Action Items*, *5 virálních hooků*, *Překlad*) a klikněte na **✨ Zpracovat v Bionic Studiu**.
 
 ---
 
-### 6. 🔥 Reels Titulky, Kontextová oprava přes Gemma 4 12B QAT & DaVinci Resolve Overlay
+### 6. 🔥 Reels Titulky, Dávková oprava Gemma 4 12B QAT & DaVinci Resolve Overlay
 Přejděte na záložku **🔥 Reels Titulky & Overlay (DaVinci)**:
 
-#### Krok 1: Časový výřez a dvoustupňový AI přepis (`Whisper Turbo` ➔ `Gemma 4 12B QAT`)
-* **Limitování části videa (nepovinné):** Zadejte čas **Od** (např. `00:10`) a **Do** (např. `00:50`), pokud chcete otitulkovat jen vybraný úsek videa. Můžete zvolit, zda má výsledný overlay začínat od `00:00` (pro samostatný oříznutý klip), nebo si má zachovat původní čas videa (pro vložení na plnou časovou osu v DaVinci Resolve).
-* **Slova na titulek & Téma:** Zvolte počet slov na obrazovce (`2–3 slova` pro dynamické Reels/TikTok, `1 slovo` pro Hormozi Flash styl, nebo `4–5 slov`) a volitelně připište téma/klíčová slova.
-* Klikněte na **🪄 1. Přepsat (Whisper Turbo) + Opravit (Gemma 4 12B)**:
-  1. **Whisper Turbo** nejprve na GPU provede přepis s přesným časováním každého jednotlivého slova (*word-level timestamps*).
-  2. Celý přepis se následně pošle do vašeho lokálního modelu **`google/gemma-4-12b-qat`**, který podle okolního kontextu opraví přeslechnutá nebo nesmyslná slova při 100% zachování časových značek.
-* V textovém editoru vlevo dole můžete libovolné slovo nebo řádek ještě ručně upravit.
+#### Krok 1: Přesný přepis a inteligentní oprava (`Whisper Turbo` ➔ `Gemma 4 12B QAT`)
+* **Milisekundově přesný časový výřez:** Dvoufázové FFmpeg hledání odstraní keyframe posun u oříznutých klipů.
+* **Slovník pojmů a oprav (Glossary):** Trvale ukládaný slovník podporuje jak samotné pojmy (`DaVinci Resolve, RTX 5060 Ti, workflow`), tak explicitní opravy (`da vinči -> DaVinci Resolve, setap -> setup`).
+* **Chytré lingvistické dělení bloků:** Nenechává české/slovenské/anglické krátké předložky a spojky (`v, k, s, z, na, do, se, a, the...`) viset samotné na konci titulku, spojuje rozsekanou BPE interpunkci a uzavírá mikro-mezery (< 120 ms) proti problikávání.
+* **Dávková, jistotou vedená oprava v Gemma 4 12B QAT:**
+  1. Dlouhá videa se opravují v překrývajících se kontextových dávkách (zvládne 15s Reel i 2hodinový podcast bez rozjetí číslování).
+  2. Whisper předává Gemmě konkrétní nejistá slova (`prob < 0.65`), teplota je snížena na `0.12` a každý řádek prochází ochranným filtrem (guardrail) proti halucinacím.
+  3. Zarovnání přes `difflib.SequenceMatcher` zachová přesné Whisper časy nezměněných slov i tehdy, když Gemma sloučí dvě slova v jedno (`da vinči` ➔ `DaVinci`).
+* **Profesionální nástroje editoru & QA diagnostika:**
+  * `📂 Import` (`.SRT` / `.VTT` / `.ASS`), `🔍 Nahradit`, `🔧 Časování`, `⏱️ ±ms` (globální posun synchronizace), `📋 Opravy / QA` (přesný diff před ➔ po + analýza kvality 0–100 %) a `↩️ Zpět` (návrat před Gemmu).
 
-#### Krok 2: Vzhled titulků a živý náhled
-* Vpravo nahoře vidíte **živý grafický náhled** přesně tak, jak budou titulky vypadat.
-* Můžete nastavit:
-  * **Font a velikost písma** (`Arial Black`, `Impact`, `Segoe UI Bold`, `Trebuchet MS`, `Verdana`, `Tahoma`... + velikost `52 px` až `115 px`).
-  * **Hlavní barvu textu, barvu právě vyslovovaného slova (Karaoke efekt) a barvu/tloušťku obrysu** (včetně vlastního kapátka barev `🎨`).
-  * **Pozici a efekty:** Dole / Uprostřed / Nahoře, výšku od okraje, `VELKÁ PÍSMENA (ALL CAPS)`, `Pop-in animaci` a tmavý box pod textem.
-  * **Cílové rozlišení a poměr stran:** `9:16 Vertikální (1080×1920 nebo 4K 2160×3840)` pro Reels/TikTok/Shorts, `16:9 Horizontální (1920×1080 nebo 4K)` pro YouTube, `1:1 Čtverec`, `4:5 Portrét` nebo `Původní rozlišení zdrojového videa`.
+#### Krok 2: Šablony vzhledu (Presets), Karaoke režimy & Živý náhled
+* **6 hotových šablon na 1 kliknutí** (*Hormozi Viral*, *Modern Creator*, *Neon Tech*, *Podcast Box*, *Cinematic Minimal*, *Viral Word-by-Word*) + `💾 Uložit styl` pro vlastní šablony.
+* **4 režimy Karaoke / Animace:** Čistá barva bez poskakování řádku, Barva + Pop zvětšení, Postupné odkrývání slov (*Word-by-word build*), nebo celý blok najednou.
+* **Živý náhled** vykresluje reálný text z editoru s volitelnými vodícími čárami **Safe Zone** pro Instagram Reels / TikTok / Shorts.
+* **Auto FPS:** Automaticky detekuje snímkovou frekvenci i rotaci zdrojového videa (včetně vertikálních videí z telefonu).
 
-#### Krok 3: Jak přidat titulky do DaVinci Resolve (3 snadné způsoby)
-Klikněte na **🎬 2. Vygenerovat Reels Video Overlay / Titulky**. Podle zvoleného režimu exportu postupujte v **DaVinci Resolve** takto:
-
-1. **🅰️ Průhledné `.MOV` s Alfa kanálem *(Doporučeno – nejjednodušší použití)*:**
-   * V DaVinci Resolve otevřete záložku **Edit**.
-   * Na stopu **Video 1 (V1)** dejte své původní video.
-   * Vygenerovaný soubor `..._reels_overlay_alpha.mov` přetáhněte myší přímo nad něj do stopy **Video 2 (V2)**.
-   * **Hotovo!** Soubor má přímý průhledný Alfa kanál (`QuickTime Animation ARGB`), takže titulky včetně animací, obrysů, stínů a Karaoke zvýraznění okamžitě visí nad původním videem bez jakéhokoliv klíčování.
-2. **🅱️ Černé pozadí `.MP4` *(Extrémně malý soubor přes GPU NVENC)*:**
-   * Vložte vygenerovaný `.mp4` soubor do stopy **Video 2 (V2)** nad původní video.
-   * Označte klip ve stopě V2, vpravo nahoře otevřete **Inspector ➔ Composite** a přepněte **Composite Mode** z `Normal` na **`Screen`** nebo **`Add`**. Černé pozadí okamžitě zmizí.
-3. **🅲 Zelené plátno `.MP4` (`#00FF00`) / Přímé vypálení do videa (`Burn-in`) / `.ASS` + `.SRT`:**
-   * U zeleného plátna použijte v DaVinci efekt **3D Keyer**.
-   * U režimu **Přímé vypálení do videa (Burn-in)** program rovnou vytvoří hotové video s titulky přímo v obraze.
-   * Současně se vedle videa vždy automaticky uloží i soubory `.ASS` a `.SRT` (`File ➔ Import ➔ Subtitle`).
+#### Krok 3: Export do DaVinci Resolve (vždy s doprovodnými `.ASS`, `.SRT` i `.VTT`)
+1. **🅰️ Průhledné `.MOV` — ProRes 4444 Alpha *(Doporučeno pro DaVinci Resolve)*:** 10-bit kodek s přímým Alfa kanálem (`yuva444p10le`), extrémně plynulé přehrávání ve stopě **Video 2 (V2)** (s automatickým fallbackem na `qtrle`).
+2. **🅱️ Průhledné `.MOV` — QuickTime Animation (`qtrle`):** Univerzální bezztrátový Alfa overlay.
+3. **🅲 Černé pozadí / Zelené plátno `.MP4`:** Kompaktní H.264 přes GPU NVENC (s automatickým fallbackem na CPU `libx264`).
+4. **🅳 Přímé vypálení do videa (`Burn-in`):** Volitelně s **Center Crop 9:16** (vyplnění na výšku bez černých pruhů) a frame-accurate ořezem.
 
 ---
 
 ## 🗂️ Struktura projektu
-* [`app.py`](file:///c:/Projekty/AudioExtracter/AudioExtracter/app.py) – Hlavní GUI aplikace (CustomTkinter + Drag & Drop).
-* [`reels_engine.py`](file:///c:/Projekty/AudioExtracter/AudioExtracter/reels_engine.py) – Engine pro dynamické Reels titulky, kontextovou opravu přes Gemma 4 12B QAT, živý náhled a DaVinci Resolve Alfa/NVENC overlay export.
-* [`youtube_engine.py`](file:///c:/Projekty/AudioExtracter/AudioExtracter/youtube_engine.py) – Modul pro stahování YouTube videí a audia (`MP4`, `MOV`, `MKV`, `MP3`, `AAC`, `WAV`).
-* [`media_engine.py`](file:///c:/Projekty/AudioExtracter/AudioExtracter/media_engine.py) – FFmpeg jádro pro analýzu médií, extrakci zvuku, hlasitostní normalizaci a GPU NVENC konverze.
-* [`ai_engine.py`](file:///c:/Projekty/AudioExtracter/AudioExtracter/ai_engine.py) – Modul pro lokální AI přepis s podporou modelu z Bionic Studia, CUDA 12 z Bionic Studia a komunikaci s Bionic Studio API.
-* [`gguf_whisper_loader.py`](file:///c:/Projekty/AudioExtracter/AudioExtracter/gguf_whisper_loader.py) – Offline loader a konvertor pro stažený `whisper-large-v3-turbo-Q8_0.gguf` model přímo z Bionic Studia.
-* [`setup.bat`](file:///c:/Projekty/AudioExtracter/AudioExtracter/setup.bat) – Jednoklikový instalátor prostředí, závislostí a zástupce na Ploše.
-* [`run.bat`](file:///c:/Projekty/AudioExtracter/AudioExtracter/run.bat) – Rychlý spouštěč aplikace bez konzole.
-* [`create_shortcut.py`](file:///c:/Projekty/AudioExtracter/AudioExtracter/create_shortcut.py) & [`generate_icon.py`](file:///c:/Projekty/AudioExtracter/AudioExtracter/generate_icon.py) – Generátor ikony a zástupce na Plochu Windows.
+* `app.py` – Hlavní GUI aplikace (CustomTkinter + Drag & Drop + trvalé ukládání nastavení a presetů).
+* `subtitle_processor.py` – Dedikované jádro pro zpracování titulků: anti-halucinační filtr, oprava BPE/interpunkce, lingvistické dělení bloků bez sirotků, `SequenceMatcher` zarovnání časů, slovník pojmů, SRT/VTT/ASS import/export a QA diagnostika.
+* `reels_engine.py` – Dávková kontextová korektura přes Gemma 4 12B QAT s guardraily a diffem, šablony vzhledu, bezchybný `.ASS` generátor, živý náhled se Safe Zone a DaVinci Resolve ProRes 4444 / qtrle / NVENC / x264 renderer.
+* `ai_engine.py` – Lokální Whisper přepis s hlasovou předúpravou, přesným ořezem, `initial_prompt`, uchováním jistoty slov a odolným Bionic Studio API klientem.
+* `gguf_whisper_loader.py` – Offline GGUF ➔ CTranslate2 konvertor s oficiálními kalibrovanými alignment heads pro `whisper-large-v3-turbo` a automatickou opravou existující cache.
+* `media_engine.py` – FFmpeg jádro s reálným ověřením NVENC, detekcí FPS a rotace videa, dynamickou detekcí GPU a bezpečným ukončováním procesů.
+* `youtube_engine.py` – Modul pro stahování YouTube videí a audia (`MP4`, `MOV`, `MKV`, `MP3`, `AAC`, `WAV`) s NVENC/x264 fallbackem.
+* `tests/` – Automatizovaná testovací sada (`pytest`) ověřující časování, anti-halucinační filtr, zarovnání slov, Gemma guardraily, ASS/SRT/VTT generování i GGUF konfiguraci.
+* `setup.bat` & `run.bat` – Jednoklikový instalátor prostředí a rychlý spouštěč pro Windows.
+* `create_shortcut.py` & `generate_icon.py` – Generátor ikony a zástupce na Plochu Windows.
+

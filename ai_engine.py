@@ -1,15 +1,28 @@
 import os
+import re
 import sys
 import json
+import inspect
+import itertools
 import subprocess
 import tempfile
 import threading
 from pathlib import Path
-from typing import Callable, Optional, List, Dict, Any
-import requests
+from typing import Callable, Optional, List, Dict, Any, Tuple
+try:
+    import requests
+except ImportError:
+    requests = None  # type: ignore
 
-from media_engine import get_ffmpeg_exe, CREATE_NO_WINDOW
+from media_engine import get_ffmpeg_exe, build_accurate_seek_args, CREATE_NO_WINDOW
 from gguf_whisper_loader import find_local_bionic_whisper_gguf, convert_bionic_gguf_to_ct2
+from subtitle_processor import (
+    format_timestamp_srt,
+    format_timestamp_vtt,
+    format_timestamp_short,
+    build_whisper_initial_prompt,
+    filter_hallucinated_segments,
+)
 
 
 def _register_nvidia_dll_paths():
@@ -56,7 +69,6 @@ def _register_nvidia_dll_paths():
                     os.add_dll_directory(bin_path)
                 except Exception:
                     pass
-            # Explicitně přednačíst CUDA 12 knihovny do paměti procesu přes ctypes
             try:
                 import ctypes
                 for dll_name in ("cudart64_12.dll", "cublasLt64_12.dll", "cublas64_12.dll"):
@@ -86,54 +98,32 @@ def detect_bionic_server_url() -> str:
     except Exception:
         pass
 
-    # Otestovat běžné porty 1235 a 1234
-    for port in (1235, 1234):
-        try:
-            r = requests.get(f"http://localhost:{port}/v1/models", timeout=0.8)
-            if r.status_code == 200:
-                return f"http://localhost:{port}/v1"
-        except Exception:
-            pass
+    if requests is not None:
+        for port in (1235, 1234):
+            try:
+                r = requests.get(f"http://localhost:{port}/v1/models", timeout=0.8)
+                if r.status_code == 200:
+                    return f"http://localhost:{port}/v1"
+            except Exception:
+                pass
 
     return "http://localhost:1235/v1"
 
 
-def format_timestamp_srt(seconds: float) -> str:
-    """Převede sekundy na SRT časový formát HH:MM:SS,mmm."""
-    ms = int(round((seconds - int(seconds)) * 1000))
-    total_sec = int(seconds)
-    s = total_sec % 60
-    m = (total_sec // 60) % 60
-    h = total_sec // 3600
-    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
-
-
-def format_timestamp_vtt(seconds: float) -> str:
-    """Převede sekundy na WebVTT časový formát HH:MM:SS.mmm."""
-    ms = int(round((seconds - int(seconds)) * 1000))
-    total_sec = int(seconds)
-    s = total_sec % 60
-    m = (total_sec // 60) % 60
-    h = total_sec // 3600
-    return f"{h:02d}:{m:02d}:{s:02d}.{ms:03d}"
-
-
-def format_timestamp_short(seconds: float) -> str:
-    """Převede sekundy na čitelný čas [MM:SS] nebo [HH:MM:SS]."""
-    total_sec = int(seconds)
-    s = total_sec % 60
-    m = (total_sec // 60) % 60
-    h = total_sec // 3600
-    if h > 0:
-        return f"[{h:02d}:{m:02d}:{s:02d}]"
-    return f"[{m:02d}:{s:02d}]"
-
-
 class TranscriptionResult:
-    def __init__(self, segments: List[Dict[str, Any]], detected_language: str, duration: float):
-        self.segments = segments  # [{"start": float, "end": float, "text": str}]
+    def __init__(
+        self,
+        segments: List[Dict[str, Any]],
+        detected_language: str,
+        duration: float,
+        filtered_hallucinations: int = 0,
+        language_probability: float = 1.0,
+    ):
+        self.segments = segments  # [{"start": float, "end": float, "text": str, "words": [...], ...}]
         self.detected_language = detected_language
         self.duration = duration
+        self.filtered_hallucinations = filtered_hallucinations
+        self.language_probability = language_probability
 
     def to_plain_text(self, include_timestamps: bool = False) -> str:
         lines = []
@@ -150,28 +140,50 @@ class TranscriptionResult:
 
     def to_srt(self) -> str:
         blocks = []
-        for idx, seg in enumerate(self.segments, start=1):
+        idx = 1
+        for seg in self.segments:
+            txt = seg["text"].strip()
+            if not txt:
+                continue
             start_ts = format_timestamp_srt(seg["start"])
             end_ts = format_timestamp_srt(seg["end"])
-            txt = seg["text"].strip()
             blocks.append(f"{idx}\n{start_ts} --> {end_ts}\n{txt}")
+            idx += 1
         return "\n\n".join(blocks)
 
     def to_vtt(self) -> str:
-        blocks = ["WEBVTT\n"]
+        blocks = ["WEBVTT"]
         for seg in self.segments:
+            txt = seg["text"].strip()
+            if not txt:
+                continue
             start_ts = format_timestamp_vtt(seg["start"])
             end_ts = format_timestamp_vtt(seg["end"])
-            txt = seg["text"].strip()
             blocks.append(f"{start_ts} --> {end_ts}\n{txt}")
-        return "\n\n".join(blocks)
+        return "\n\n".join(blocks) + "\n"
+
+
+def _filter_supported_kwargs(fn: Callable, kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    """Odfiltruje nepovolené parametry podle reálné signatury nainstalované verze faster-whisper."""
+    try:
+        sig = inspect.signature(fn)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if has_var_kw:
+            return kwargs
+        return {k: v for k, v in kwargs.items() if k in sig.parameters}
+    except Exception:
+        return kwargs
 
 
 class WhisperTranscriber:
     """
     Správa lokálního Whisper modelu s přímým využitím již staženého modelu v Bionic Studiu
-    (whisper-large-v3-turbo-Q8_0.gguf) na RTX 5060 Ti (CUDA float16) bez stahování z internetu.
+    (whisper-large-v3-turbo-Q8_0.gguf) na GPU (CUDA float16) nebo CPU bez stahování z internetu.
+    Zahrnuje hlasovou předúpravu zvuku, přesné oříznutí, initial_prompt, anti-halucinační filtr
+    a uchování word-level jistoty (probability).
     """
+
+    SPEECH_ENHANCE_FILTER = "highpass=f=80,lowpass=f=7800,dynaudnorm=f=150:g=15:p=0.9:m=10"
 
     def __init__(self, cache_dir: Optional[str] = None):
         self.cache_dir = cache_dir or os.path.join(os.path.dirname(os.path.abspath(__file__)), "models_cache")
@@ -187,23 +199,42 @@ class WhisperTranscriber:
         media_path: str,
         trim_start_sec: Optional[float] = None,
         trim_end_sec: Optional[float] = None,
+        enhance_speech: bool = True,
     ) -> str:
-        """Extrahuje 16kHz mono WAV pro maximální rychlost a spolehlivost přepisu z jakéhokoli videa/audia."""
+        """
+        Extrahuje 16kHz mono WAV s dvoufázovým přesným ořezem (nulový keyframe posun titulků)
+        a volitelným hlasovým předzpracováním (odstranění dunění/šumu + vyrovnání dynamiky hlasu).
+        """
         ffmpeg = get_ffmpeg_exe()
         tmp_fd, tmp_wav = tempfile.mkstemp(suffix=".wav", prefix="whisper_audio_")
         os.close(tmp_fd)
-        cmd = [ffmpeg, "-y", "-hide_banner"]
-        if trim_start_sec is not None and trim_start_sec > 0:
-            cmd += ["-ss", f"{trim_start_sec:.2f}"]
-        if trim_end_sec is not None and trim_end_sec > 0:
-            cmd += ["-to", f"{trim_end_sec:.2f}"]
-        cmd += [
-            "-i", media_path,
-            "-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1",
-            tmp_wav
-        ]
+
+        pre_args, post_args = build_accurate_seek_args(media_path, trim_start_sec, trim_end_sec)
+
+        def _build_cmd(with_filter: bool) -> list[str]:
+            cmd = [ffmpeg, "-y", "-hide_banner"]
+            cmd += pre_args
+            cmd += ["-i", media_path]
+            cmd += post_args
+            cmd += ["-vn"]
+            if with_filter:
+                cmd += ["-af", self.SPEECH_ENHANCE_FILTER]
+            cmd += ["-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", tmp_wav]
+            return cmd
+
+        if enhance_speech:
+            res = subprocess.run(
+                _build_cmd(with_filter=True),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            if res.returncode == 0 and os.path.isfile(tmp_wav) and os.path.getsize(tmp_wav) > 128:
+                return tmp_wav
+
+        # Čistý fallback bez filtru (nebo pokud uživatel hlasový filtr vypnul)
         subprocess.run(
-            cmd,
+            _build_cmd(with_filter=False),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             creationflags=CREATE_NO_WINDOW,
@@ -238,11 +269,66 @@ class WhisperTranscriber:
 
         model_map = {
             "large-v3 (Maximální přesnost)": "large-v3",
+            "large-v3-turbo (Rychlý & přesný)": "deepdml/faster-whisper-large-v3-turbo-ct2",
             "medium (Střední velikost)": "medium",
             "small (Rychlý, menší nároky)": "small",
             "base (Základní rychlý)": "base",
         }
         return model_map.get(model_size, model_size), False
+
+    def _build_transcribe_kwargs(
+        self,
+        lang_code: Optional[str],
+        word_timestamps: bool,
+        initial_prompt: Optional[str],
+        anti_hallucination: bool,
+        beam_size: int,
+    ) -> Dict[str, Any]:
+        kwargs: Dict[str, Any] = {
+            "language": lang_code,
+            "beam_size": max(1, int(beam_size)),
+            "best_of": max(1, int(beam_size)),
+            "word_timestamps": word_timestamps,
+            "vad_filter": True,
+            "vad_parameters": {
+                "threshold": 0.45,
+                "min_speech_duration_ms": 150,
+                "min_silence_duration_ms": 350,
+                "speech_pad_ms": 250,
+            },
+            "temperature": (0.0, 0.2, 0.4, 0.6, 0.8, 1.0),
+            "compression_ratio_threshold": 2.4,
+            "log_prob_threshold": -1.0,
+            "no_speech_threshold": 0.6,
+        }
+
+        if initial_prompt:
+            kwargs["initial_prompt"] = initial_prompt
+
+        if anti_hallucination:
+            # Vypnutí řetězení kontextu přes 30s okna dramaticky omezuje opakovací smyčky a halucinace v Reels/hudbě
+            kwargs["condition_on_previous_text"] = False
+            kwargs["repetition_penalty"] = 1.05
+            kwargs["no_repeat_ngram_size"] = 3
+            if word_timestamps:
+                kwargs["hallucination_silence_threshold"] = 2.0
+        else:
+            kwargs["condition_on_previous_text"] = True
+
+        return kwargs
+
+    def _load_cpu_fallback(self, actual_model_id: str, is_local: bool):
+        from faster_whisper import WhisperModel
+        cpu_threads = max(2, min(8, os.cpu_count() or 6))
+        self._loaded_model = WhisperModel(
+            actual_model_id,
+            device="cpu",
+            compute_type="int8",
+            download_root=None if is_local else self.cache_dir,
+            local_files_only=is_local,
+            cpu_threads=cpu_threads,
+        )
+        self._loaded_model_key = f"{actual_model_id}:cpu:int8"
 
     def transcribe(
         self,
@@ -253,6 +339,12 @@ class WhisperTranscriber:
         word_timestamps: bool = False,
         trim_start_sec: Optional[float] = None,
         trim_end_sec: Optional[float] = None,
+        initial_prompt: Optional[str] = None,
+        hint_text: str = "",
+        glossary_text: str = "",
+        enhance_speech: bool = True,
+        anti_hallucination: bool = True,
+        beam_size: int = 5,
         progress_callback: Optional[Callable[[float, str], None]] = None,
         segment_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
         cancel_event: Optional[threading.Event] = None,
@@ -260,12 +352,22 @@ class WhisperTranscriber:
         from faster_whisper import WhisperModel
 
         if progress_callback:
-            progress_callback(0.02, "Připravuji zvukovou stopu (16 kHz WAV)...")
+            stage_msg = (
+                "Připravuji a čistím hlasovou stopu (16 kHz WAV + speech norm)..."
+                if enhance_speech
+                else "Připravuji zvukovou stopu (16 kHz WAV)..."
+            )
+            progress_callback(0.02, stage_msg)
 
         start_offset = float(trim_start_sec) if (trim_start_sec is not None and trim_start_sec > 0) else 0.0
         tmp_wav = None
         try:
-            tmp_wav = self._extract_temp_wav(media_path, trim_start_sec=trim_start_sec, trim_end_sec=trim_end_sec)
+            tmp_wav = self._extract_temp_wav(
+                media_path,
+                trim_start_sec=trim_start_sec,
+                trim_end_sec=trim_end_sec,
+                enhance_speech=enhance_speech,
+            )
 
             if cancel_event and cancel_event.is_set():
                 raise RuntimeError("Přepis byl zrušen.")
@@ -297,20 +399,10 @@ class WhisperTranscriber:
                         if progress_callback:
                             progress_callback(
                                 0.09,
-                                f"CUDA inicializace selhala ({cuda_err}), přepínám na CPU (int8) na Ryzenu 9600..."
+                                f"CUDA inicializace selhala ({cuda_err}), přepínám na CPU (int8)..."
                             )
                         device = "cpu"
-                        compute_type = "int8"
-                        model_key = f"{actual_model_id}:cpu:int8"
-                        self._loaded_model = WhisperModel(
-                            actual_model_id,
-                            device="cpu",
-                            compute_type="int8",
-                            download_root=None if is_local else self.cache_dir,
-                            local_files_only=is_local,
-                            cpu_threads=8,
-                        )
-                        self._loaded_model_key = model_key
+                        self._load_cpu_fallback(actual_model_id, is_local)
                     else:
                         raise
 
@@ -321,50 +413,46 @@ class WhisperTranscriber:
             if language and not language.startswith("Auto"):
                 lang_code = language.split(" ")[0].strip().lower()
 
-            import itertools
-            try:
-                segments_gen, info = self._loaded_model.transcribe(
-                    tmp_wav,
-                    language=lang_code,
-                    beam_size=5,
-                    word_timestamps=word_timestamps,
-                    vad_filter=True,
-                    vad_parameters=dict(min_silence_duration_ms=500),
-                )
-                first_item = next(segments_gen, None)
-                if first_item is not None:
-                    segments_gen = itertools.chain([first_item], segments_gen)
+            resolved_prompt = initial_prompt or build_whisper_initial_prompt(
+                hint_text=hint_text,
+                glossary_text=glossary_text,
+                language_code=lang_code,
+            )
+
+            raw_kwargs = self._build_transcribe_kwargs(
+                lang_code=lang_code,
+                word_timestamps=word_timestamps,
+                initial_prompt=resolved_prompt,
+                anti_hallucination=anti_hallucination,
+                beam_size=beam_size,
+            )
+
+            def _invoke_transcribe():
+                safe_kw = _filter_supported_kwargs(self._loaded_model.transcribe, raw_kwargs)
+                gen, inf = self._loaded_model.transcribe(tmp_wav, **safe_kw)
+                first = next(gen, None)
+                if first is not None:
+                    gen = itertools.chain([first], gen)
                 else:
-                    segments_gen = iter([])
+                    gen = iter([])
+                return gen, inf
+
+            try:
+                segments_gen, info = _invoke_transcribe()
             except Exception as runtime_cuda_err:
-                if device == "cuda" and ("cublas" in str(runtime_cuda_err).lower() or "cuda" in str(runtime_cuda_err).lower() or "cudnn" in str(runtime_cuda_err).lower()):
+                err_low = str(runtime_cuda_err).lower()
+                if device == "cuda" and ("cublas" in err_low or "cuda" in err_low or "cudnn" in err_low):
                     if progress_callback:
-                        progress_callback(0.14, f"CUDA knihovna nebyla nalezena ({runtime_cuda_err}), přepínám na CPU (Ryzen 9600)...")
+                        progress_callback(0.14, f"CUDA knihovna nebyla nalezena ({runtime_cuda_err}), přepínám na CPU...")
                     device = "cpu"
-                    compute_type = "int8"
-                    model_key = f"{actual_model_id}:cpu:int8"
-                    self._loaded_model = WhisperModel(
-                        actual_model_id,
-                        device="cpu",
-                        compute_type="int8",
-                        download_root=None if is_local else self.cache_dir,
-                        local_files_only=is_local,
-                        cpu_threads=8,
-                    )
-                    self._loaded_model_key = model_key
-                    segments_gen, info = self._loaded_model.transcribe(
-                        tmp_wav,
-                        language=lang_code,
-                        beam_size=5,
-                        word_timestamps=word_timestamps,
-                        vad_filter=True,
-                        vad_parameters=dict(min_silence_duration_ms=500),
-                    )
+                    self._load_cpu_fallback(actual_model_id, is_local)
+                    segments_gen, info = _invoke_transcribe()
                 else:
                     raise
 
             total_dur = info.duration if info.duration and info.duration > 0 else 1.0
-            collected_segments = []
+            collected_segments: List[Dict[str, Any]] = []
+            filtered_count = 0
 
             for seg in segments_gen:
                 if cancel_event and cancel_event.is_set():
@@ -373,10 +461,12 @@ class WhisperTranscriber:
                 words_list = []
                 if word_timestamps and getattr(seg, "words", None):
                     for w in seg.words:
+                        w_prob = getattr(w, "probability", None)
                         words_list.append({
                             "start": float(w.start) + start_offset,
                             "end": float(w.end) + start_offset,
                             "word": w.word.strip(),
+                            "prob": float(w_prob) if w_prob is not None else 1.0,
                         })
 
                 seg_dict = {
@@ -384,7 +474,17 @@ class WhisperTranscriber:
                     "end": float(seg.end) + start_offset,
                     "text": seg.text.strip(),
                     "words": words_list,
+                    "avg_logprob": float(getattr(seg, "avg_logprob", 0.0) or 0.0),
+                    "no_speech_prob": float(getattr(seg, "no_speech_prob", 0.0) or 0.0),
                 }
+
+                if anti_hallucination:
+                    clean_one, rem = filter_hallucinated_segments([seg_dict])
+                    if rem > 0 or not clean_one:
+                        filtered_count += 1
+                        continue
+                    seg_dict = clean_one[0]
+
                 collected_segments.append(seg_dict)
 
                 if segment_callback:
@@ -397,13 +497,19 @@ class WhisperTranscriber:
                         f"Přepisuji ({info.language.upper()}): {format_timestamp_short(seg.end)} / {format_timestamp_short(total_dur)}"
                     )
 
+            filter_note = f" (odfiltrováno {filtered_count} halucinací)" if filtered_count > 0 else ""
             if progress_callback:
-                progress_callback(1.0, f"Přepis dokončen! Detekovaný jazyk: {info.language.upper()}")
+                progress_callback(
+                    1.0,
+                    f"Přepis dokončen! Detekovaný jazyk: {info.language.upper()}{filter_note}",
+                )
 
             return TranscriptionResult(
                 segments=collected_segments,
                 detected_language=info.language,
                 duration=total_dur,
+                filtered_hallucinations=filtered_count,
+                language_probability=float(getattr(info, "language_probability", 1.0) or 1.0),
             )
 
         finally:
@@ -417,14 +523,16 @@ class WhisperTranscriber:
 class BionicStudioClient:
     """
     Klient pro propojení s Bionic Studio / LM Studio lokálním serverem (OpenAI-kompatibilní API).
-    Automaticky detekuje port (1235 nebo 1234) a odfiltruje non-LLM modely (whisper, surya-ocr, embedding).
+    Automaticky detekuje port (1235 nebo 1234), filtruje non-LLM modely a bezpečně komunikuje
+    s libovolným OpenAI-kompatibilním serverem.
     """
 
-    NON_LLM_KEYWORDS = ("whisper", "embed", "surya", "ocr", "tts", "nomic")
+    NON_LLM_KEYWORDS = ("whisper", "embed", "surya", "ocr", "tts", "nomic", "rerank")
 
     def __init__(self, base_url: Optional[str] = None, api_key: str = "lm-studio"):
         self.base_url = (base_url or detect_bionic_server_url()).rstrip("/")
         self.api_key = api_key
+        self.last_available_models: List[str] = []
 
     def _filter_llm_models(self, models: List[str]) -> List[str]:
         llm_only = [
@@ -433,11 +541,30 @@ class BionicStudioClient:
         ]
         return llm_only if llm_only else models
 
+    def choose_model(
+        self,
+        llm_models: List[str],
+        preferred_model: Optional[str] = None,
+        prefer_gemma: bool = False,
+    ) -> str:
+        if preferred_model and preferred_model in llm_models:
+            return preferred_model
+        if prefer_gemma:
+            for m in llm_models:
+                if "gemma" in m.lower():
+                    return m
+        if llm_models:
+            return llm_models[0]
+        return preferred_model or "google/gemma-4-12b-qat"
+
     def check_connection(self) -> tuple[bool, str, List[str]]:
         """
         Otestuje spojení s Bionic / LM Studio serverem. Pokud na zadaném portu neodpovídá,
         automaticky zkusí detekovaný port z Bionic Studia (např. 1235 <-> 1234).
         """
+        if requests is None:
+            return False, "Chybí knihovna 'requests' (spusťte setup.bat).", []
+
         urls_to_try = [self.base_url]
         auto_url = detect_bionic_server_url().rstrip("/")
         if auto_url not in urls_to_try:
@@ -458,6 +585,7 @@ class BionicStudioClient:
                     data = resp.json()
                     all_models = [m.get("id", "unknown") for m in data.get("data", [])]
                     llm_models = self._filter_llm_models(all_models)
+                    self.last_available_models = llm_models
                     has_whisper = any("whisper" in m.lower() for m in all_models)
                     whisper_tag = " + Whisper Turbo nalezen" if has_whisper else ""
                     if llm_models:
@@ -466,7 +594,79 @@ class BionicStudioClient:
             except Exception:
                 continue
 
+        self.last_available_models = []
         return False, "Server neběží (zapněte Bionic Studio na portu 1235/1234)", []
+
+    @staticmethod
+    def clean_llm_reply(text: str) -> str:
+        """Odstraní případné <think>/<thought> bloky a markdown code-fence obaly."""
+        cleaned = re.sub(r"<(?:think|thought)>.*?</(?:think|thought)>", "", text, flags=re.DOTALL | re.IGNORECASE)
+        return cleaned.strip()
+
+    def chat_completion(
+        self,
+        messages: List[Dict[str, str]],
+        model_id: Optional[str] = None,
+        prefer_gemma: bool = False,
+        temperature: float = 0.2,
+        top_p: float = 0.9,
+        repeat_penalty: float = 1.08,
+        timeout: int = 180,
+    ) -> Tuple[bool, str, str]:
+        """
+        Provede volání /chat/completions s automatickým fallbackem při odmítnutí
+        nestandardních parametrů (chat_template_kwargs / reasoning_effort / repeat_penalty).
+        Vrací (ok, content_or_error, used_model_id).
+        """
+        if requests is None:
+            return False, "Chybí knihovna 'requests' (spusťte setup.bat).", ""
+
+        if model_id and model_id in self.last_available_models:
+            chosen_model = model_id
+        else:
+            ok, msg, llm_models = self.check_connection()
+            if not ok:
+                return False, f"Nelze se spojit s Bionic Studiem na {self.base_url}.\nDetail: {msg}", ""
+            chosen_model = self.choose_model(llm_models, preferred_model=model_id, prefer_gemma=prefer_gemma)
+
+        url = f"{self.base_url}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+
+        payload_full: Dict[str, Any] = {
+            "model": chosen_model,
+            "messages": messages,
+            "temperature": temperature,
+            "top_p": top_p,
+            "repeat_penalty": repeat_penalty,
+            "chat_template_kwargs": {"enable_thinking": False},
+            "reasoning_effort": "none",
+        }
+        payload_standard: Dict[str, Any] = {
+            "model": chosen_model,
+            "messages": messages,
+            "temperature": temperature,
+            "top_p": top_p,
+        }
+
+        try:
+            resp = requests.post(url, json=payload_full, headers=headers, timeout=timeout)
+            # Pokud jiný OpenAI-kompatibilní server odmítne LM Studio rozšíření (400/422), zkusit standardní payload
+            if resp.status_code in (400, 422):
+                resp = requests.post(url, json=payload_standard, headers=headers, timeout=timeout)
+
+            if resp.status_code == 200:
+                data = resp.json()
+                choices = data.get("choices", [])
+                if choices:
+                    content = choices[0].get("message", {}).get("content", "") or ""
+                    return True, self.clean_llm_reply(content), chosen_model
+                return False, "Bionic Studio vrátilo prázdnou odpověď.", chosen_model
+            return False, f"Chyba API ({resp.status_code}): {resp.text[:500]}", chosen_model
+        except Exception as e:
+            return False, f"Chyba při komunikaci s Bionic Studiem: {str(e)}", chosen_model
 
     def process_transcript(
         self,
@@ -475,60 +675,33 @@ class BionicStudioClient:
         model_id: Optional[str] = None,
     ) -> tuple[bool, str]:
         """
-        Odešle přepsaný text do Bionic Studia ke zpracování pomocí načteného LLM (např. Gemma-4-12B nebo Qwen3.8).
+        Odešle přepsaný text do Bionic Studia ke zpracování pomocí načteného LLM (např. Gemma-4-12B nebo Qwen).
         """
         if not transcript_text.strip():
             return False, "Přepis je prázdný – nejprve prosím spusťte AI přepis audia."
 
-        ok, msg, llm_models = self.check_connection()
-        if not ok:
-            return False, f"Nelze se spojit s Bionic Studiem na {self.base_url}.\nDetail: {msg}"
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "Jsi profesionální AI asistent a editor napojený na Bionic Studio. "
+                    "Zpracováváš audio přepisy přesně podle zadání uživatele. Odpovídej přehledně, "
+                    "strukturovaně (pomocí odrážek a nadpisů) a v jazyce, který požaduje uživatel (výchozí čeština). "
+                    "Běžně používané anglicismy, anglické odborné pojmy a slang zbytečně nepřekládej do češtiny, "
+                    "pokud o plný překlad uživatel výslovně nepožádá."
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"{task_prompt}\n\n---\nZDE JE PŘEPIS AUDIA:\n{transcript_text}",
+            },
+        ]
 
-        chosen_model = model_id if (model_id and model_id in llm_models) else (llm_models[0] if llm_models else "local-model")
-
-        url = f"{self.base_url}/chat/completions"
-        payload = {
-            "model": chosen_model,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": (
-                        "Jsi profesionální AI asistent a editor napojený na Bionic Studio. "
-                        "Zpracováváš audio přepisy přesně podle zadání uživatele. Odpovídej přehledně, "
-                        "strukturovaně (pomocí odrážek a nadpisů) a v jazyce, který požaduje uživatel (výchozí čeština). "
-                        "Běžně používané anglicismy, anglické odborné pojmy a slang zbytečně nepřekládej do češtiny, "
-                        "pokud o plný překlad uživatel výslovně nepožádá."
-                    ),
-                },
-                {
-                    "role": "user",
-                    "content": f"{task_prompt}\n\n---\nZDE JE PŘEPIS AUDIA:\n{transcript_text}",
-                },
-            ],
-            "temperature": 0.5,
-            "repeat_penalty": 1.15,
-            "chat_template_kwargs": {"enable_thinking": False},
-            "reasoning_effort": "none",
-        }
-
-        try:
-            resp = requests.post(
-                url,
-                json=payload,
-                headers={
-                    "Authorization": f"Bearer {self.api_key}",
-                    "Content-Type": "application/json",
-                },
-                timeout=180,
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                choices = data.get("choices", [])
-                if choices:
-                    content = choices[0].get("message", {}).get("content", "")
-                    return True, content.strip()
-                return False, "Bionic Studio vrátilo prázdnou odpověď."
-            else:
-                return False, f"Chyba API ({resp.status_code}): {resp.text}"
-        except Exception as e:
-            return False, f"Chyba při komunikaci s Bionic Studiem: {str(e)}"
+        ok, content, _ = self.chat_completion(
+            messages=messages,
+            model_id=model_id,
+            temperature=0.35,
+            repeat_penalty=1.12,
+            timeout=180,
+        )
+        return ok, content

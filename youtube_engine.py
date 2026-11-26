@@ -229,18 +229,37 @@ def download_youtube_media(
         ]
         res = subprocess.run(cmd_copy, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=CREATE_NO_WINDOW)
         if res.returncode != 0:
-            # Pokud bylo 4K video ve VP9/AV1, překódujeme přes RTX 5060 Ti (h264_nvenc) do MOV
-            if progress_callback:
-                progress_callback(0.96, "Překódovávám VP9/AV1 stream do .MOV pomocí NVIDIA NVENC...")
-            cmd_nvenc = [
-                ffmpeg_exe, "-y", "-hide_banner",
-                "-i", source_file,
-                "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19", "-b:v", "0",
-                "-c:a", "aac", "-b:a", "192k",
-                "-movflags", "+faststart",
-                final_path,
-            ]
-            subprocess.run(cmd_nvenc, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=CREATE_NO_WINDOW, check=True)
+            from media_engine import check_nvenc_available
+            use_nvenc = check_nvenc_available()
+            if use_nvenc:
+                if progress_callback:
+                    progress_callback(0.96, "Překódovávám VP9/AV1 stream do .MOV pomocí NVIDIA NVENC...")
+                cmd_enc = [
+                    ffmpeg_exe, "-y", "-hide_banner",
+                    "-i", source_file,
+                    "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19", "-b:v", "0",
+                    "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "192k",
+                    "-movflags", "+faststart",
+                    final_path,
+                ]
+                res_enc = subprocess.run(cmd_enc, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=CREATE_NO_WINDOW)
+            else:
+                res_enc = None
+
+            if res_enc is None or res_enc.returncode != 0:
+                if progress_callback:
+                    progress_callback(0.97, "Překódovávám VP9/AV1 stream do .MOV pomocí CPU (x264)...")
+                cmd_cpu = [
+                    ffmpeg_exe, "-y", "-hide_banner",
+                    "-i", source_file,
+                    "-c:v", "libx264", "-preset", "fast", "-crf", "19",
+                    "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "192k",
+                    "-movflags", "+faststart",
+                    final_path,
+                ]
+                subprocess.run(cmd_cpu, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=CREATE_NO_WINDOW, check=True)
 
         # Smazat mezisoubor .mp4
         if os.path.isfile(final_path) and os.path.isfile(source_file):
