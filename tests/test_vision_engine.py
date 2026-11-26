@@ -611,3 +611,141 @@ def test_local_hf_backend_inference_oom_recovers_via_frame_reduction(tmp_path, m
     assert seen_frame_counts == [12, 6]
 
 
+
+
+def test_extract_frames_from_very_short_clip_does_not_crash(tmp_path):
+    """Klip kratší než 1/fps: FFmpeg 7 skončí chybou „Nothing was written“ — musí se použít záložní 1 snímek."""
+    import subprocess
+    ffmpeg = ve.get_ffmpeg_exe()
+    clip = tmp_path / "short.mp4"
+    try:
+        proc = subprocess.run(
+            [ffmpeg, "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=30:duration=0.4",
+             "-pix_fmt", "yuv420p", str(clip)],
+            capture_output=True,
+            timeout=60,
+        )
+    except Exception:
+        pytest.skip("FFmpeg není k dispozici")
+    if proc.returncode != 0 or not clip.is_file():
+        pytest.skip("FFmpeg nedokázal vytvořit testovací klip")
+
+    frames, _fps = ve.extract_video_frames_for_window(str(clip), 0.0, 0.4, sample_fps=1.0, max_side=160)
+    assert len(frames) >= 1
+    assert frames[0][0] == pytest.approx(0.0)
+    assert max(frames[0][1].size) <= 160
+
+
+def test_openai_backend_context_overflow_retries_with_fewer_frames_and_ignores_hf_ids(monkeypatch):
+    posted = []
+
+    class _Resp:
+        def __init__(self, status, data=None, text=""):
+            self.status_code = status
+            self._data = data or {}
+            self.text = text
+
+        def json(self):
+            return self._data
+
+    class _FakeReq:
+        @staticmethod
+        def get(url, headers=None, timeout=3):
+            return _Resp(200, {"data": [{"id": "gemma-4-12b-qat"}, {"id": "qwen3-vl-8b-instruct"}]})
+
+        @staticmethod
+        def post(url, json=None, headers=None, timeout=300):
+            n_imgs = sum(1 for c in json["messages"][0]["content"] if c.get("type") == "image_url")
+            posted.append((json["model"], n_imgs))
+            if n_imgs > 6:
+                return _Resp(400, text="the request exceeds the available context size (n_ctx 4096)")
+            return _Resp(200, {"choices": [{"message": {"content": "[00:00 - 00:04] Záběr."}}]})
+
+    monkeypatch.setattr(ve, "requests", _FakeReq)
+    backend = ve.OpenAIVisionServerBackend(base_url="http://localhost:1235/v1")
+    frames = [(float(i), Image.new("RGB", (32, 32), (i * 10, 0, 0))) for i in range(20)]
+
+    # HF repo ID, které GUI posílá jako výchozí, na serveru neexistuje -> automatický výběr Vision modelu
+    reply, used_model = backend.describe_window(frames, prompt="Popiš.", model_id="internlm/CapRL-Video-4B")
+    assert used_model == "qwen3-vl-8b-instruct"
+    assert reply == "[00:00 - 00:04] Záběr."
+    assert posted[-1][1] <= 6
+    assert all(m == "qwen3-vl-8b-instruct" for m, _ in posted)
+
+
+def test_openai_backend_reports_non_vision_model_clearly(monkeypatch):
+    class _Resp:
+        def __init__(self, status, data=None, text=""):
+            self.status_code = status
+            self._data = data or {}
+            self.text = text
+
+        def json(self):
+            return self._data
+
+    class _FakeReq:
+        @staticmethod
+        def get(url, headers=None, timeout=3):
+            return _Resp(200, {"data": [{"id": "llama-3.1-8b"}]})
+
+        @staticmethod
+        def post(url, json=None, headers=None, timeout=300):
+            return _Resp(400, text="Model does not support image input")
+
+    monkeypatch.setattr(ve, "requests", _FakeReq)
+    backend = ve.OpenAIVisionServerBackend(base_url="http://localhost:1235/v1")
+    with pytest.raises(RuntimeError, match="nepodporuje obrázky"):
+        backend.describe_window([(0.0, Image.new("RGB", (16, 16)))], prompt="x")
+
+
+def test_analyze_video_survives_single_broken_window(tmp_path, monkeypatch):
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"fake")
+    monkeypatch.setattr(ve, "probe_media_info", lambda p: {"has_video": True, "has_audio": False, "duration_sec": 100.0, "fps": 25.0})
+    monkeypatch.setattr(ve, "detect_scene_cuts", lambda *a, **k: [])
+
+    calls = {"n": 0}
+
+    def _fake_extract(video_path, start_sec, end_sec, sample_fps=1.0, max_side=560, max_frames=48):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("poškozený úsek")
+        return [(start_sec, Image.new("RGB", (16, 16)))], 1.0
+
+    monkeypatch.setattr(ve, "extract_video_frames_for_window", _fake_extract)
+    analyzer = ve.VideoVisualAnalyzer(cache_dir=str(tmp_path / "cache"))
+    monkeypatch.setattr(
+        analyzer.api_backend,
+        "describe_window",
+        lambda frames, prompt, model_id=None: ("[00:00 - 00:05] Něco se děje.", "qwen3-vl"),
+    )
+    res = analyzer.analyze_video(str(video), backend_type=ve.BACKEND_OPENAI_SERVER, window_sec=45.0)
+    assert res["events"]
+    assert len(res["window_errors"]) == 1
+
+    # Pokud selžou všechna okna, musí přijít srozumitelná chyba (ne prázdný výsledek)
+    monkeypatch.setattr(ve, "extract_video_frames_for_window", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
+    with pytest.raises(RuntimeError, match="nepodařilo vytáhnout"):
+        analyzer.analyze_video(str(video), backend_type=ve.BACKEND_OPENAI_SERVER, window_sec=45.0)
+
+
+def test_check_local_vlm_dependencies_is_cached_and_thread_safe(monkeypatch):
+    import threading as _th
+    calls = {"n": 0}
+
+    def _slow_check():
+        calls["n"] += 1
+        import time as _t
+        _t.sleep(0.05)
+        return {"ready": False, "missing": ["torch"], "status_text": "x"}
+
+    monkeypatch.setattr(ve, "_check_local_vlm_dependencies_uncached", _slow_check)
+    monkeypatch.setattr(ve, "_DEPS_CACHE", None)
+    threads = [_th.Thread(target=ve.check_local_vlm_dependencies) for _ in range(5)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert calls["n"] == 1
+    ve.check_local_vlm_dependencies(force_refresh=True)
+    assert calls["n"] == 2

@@ -80,6 +80,9 @@ VISION_MODEL_CATALOG: Dict[str, Dict[str, str]] = {
     },
 }
 
+# HF repo ID, která GUI posílá jako výchozí model. Pro OpenAI API server znamenají „vyber automaticky“.
+_HF_ONLY_MODEL_IDS = {v["repo_id"] for v in VISION_MODEL_CATALOG.values()}
+
 VISION_SERVER_MODEL_KEYWORDS = (
     "qwen3-vl",
     "qwen3_vl",
@@ -106,11 +109,29 @@ def resolve_vision_model_id(selection: str) -> str:
     return clean or "internlm/CapRL-Video-4B"
 
 
-def check_local_vlm_dependencies() -> Dict[str, Any]:
+_DEPS_LOCK = threading.RLock()
+_DEPS_CACHE: Optional[Dict[str, Any]] = None
+
+
+def check_local_vlm_dependencies(force_refresh: bool = False) -> Dict[str, Any]:
     """
     Zkontroluje, zda jsou v aktuálním Python prostředí nainstalované knihovny
     pro přímý lokální běh HuggingFace Qwen3-VL / CapRL-Video-4B (torch, transformers, accelerate).
+
+    Výsledek se cachuje a celé ověření běží pod zámkem: import PyTorch / Transformers / bitsandbytes
+    trvá na Windows několik sekund a souběžný první import ze dvou vláken (ověření stavu při startu
+    aplikace + kliknutí na „Spustit“) končil chybami typu „partially initialized module 'torch'“.
     """
+    global _DEPS_CACHE
+    with _DEPS_LOCK:
+        if _DEPS_CACHE is not None and not force_refresh:
+            return dict(_DEPS_CACHE)
+        info = _check_local_vlm_dependencies_uncached()
+        _DEPS_CACHE = dict(info)
+        return info
+
+
+def _check_local_vlm_dependencies_uncached() -> Dict[str, Any]:
     info: Dict[str, Any] = {
         "ready": False,
         "torch_ok": False,
@@ -434,21 +455,44 @@ def extract_video_frames_for_window(
             creationflags=CREATE_NO_WINDOW,
             timeout=180,
         )
-        if proc.returncode != 0:
-            raise RuntimeError(f"FFmpeg extrakce snímků selhala: {proc.stderr[-300:]}")
-
         files = sorted(f for f in os.listdir(tmp_dir) if f.endswith(".jpg"))
         if not files:
-            # Záloha pro extrémně krátké klipy (< 1/fps s): vytáhnout alespoň 1 snímek ze začátku okna
+            # Záloha pro extrémně krátké klipy (< 1/fps s) nebo okno za koncem streamu:
+            # FFmpeg 7 v takovém případě skončí chybou "Nothing was written" (-22), proto
+            # chybu nevyhazujeme hned, ale zkusíme vytáhnout alespoň 1 snímek ze začátku okna / videa.
             single_path = os.path.join(tmp_dir, "frame_00001.jpg")
-            cmd_single = (
-                [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
-                + pre_args
-                + ["-i", video_path]
-                + ["-frames:v", "1", "-vf", f"scale='min({max_side},iw)':'min({max_side},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2", "-q:v", "3", single_path]
+            scale_vf = (
+                f"scale='min({max_side},iw)':'min({max_side},ih)':"
+                "force_original_aspect_ratio=decrease:force_divisible_by=2"
             )
-            subprocess.run(cmd_single, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=CREATE_NO_WINDOW, timeout=30)
-            files = sorted(f for f in os.listdir(tmp_dir) if f.endswith(".jpg"))
+            for seek_args in (pre_args, []):
+                cmd_single = (
+                    [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
+                    + seek_args
+                    + ["-i", video_path]
+                    + ["-an", "-frames:v", "1", "-vf", scale_vf, "-q:v", "3", single_path]
+                )
+                try:
+                    subprocess.run(
+                        cmd_single,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        creationflags=CREATE_NO_WINDOW,
+                        timeout=60,
+                    )
+                except Exception:
+                    pass
+                files = sorted(f for f in os.listdir(tmp_dir) if f.endswith(".jpg"))
+                if files:
+                    break
+
+        if not files:
+            err_tail = (proc.stderr or "").strip()[-300:]
+            raise RuntimeError(
+                f"FFmpeg nedokázal z videa vytáhnout žádný snímek v úseku "
+                f"[{format_tc_mmss(start_sec)} - {format_tc_mmss(end_sec)}]."
+                + (f"\nDetail: {err_tail}" if err_tail else "")
+            )
 
         if len(files) > max_frames:
             # Rovnoměrný výběr se zachováním prvního i posledního snímku
@@ -784,7 +828,9 @@ class OpenAIVisionServerBackend:
     def choose_vision_model(self, preferred_model: Optional[str] = None) -> str:
         pref = (preferred_model or "").strip()
         if pref and not pref.startswith("Auto"):
-            if not self.last_models or pref in self.last_models:
+            if pref in self.last_models:
+                return pref
+            if not self.last_models and pref not in _HF_ONLY_MODEL_IDS:
                 return pref
         for m in self.last_models:
             low = m.lower()
@@ -802,7 +848,7 @@ class OpenAIVisionServerBackend:
         model_id: Optional[str] = None,
         temperature: float = 0.2,
         max_tokens: int = 1600,
-        timeout: int = 300,
+        timeout: int = 600,
     ) -> Tuple[str, str]:
         if requests is None:
             raise RuntimeError("Chybí knihovna 'requests' pro komunikaci s lokálním Vision serverem.")
@@ -813,53 +859,101 @@ class OpenAIVisionServerBackend:
                 raise RuntimeError(f"Nelze se připojit k lokálnímu Vision serveru: {msg}")
 
         chosen_model = self.choose_vision_model(model_id)
-
-        # Sestavit interleaved [časový popisek] + [JPEG snímek] pro přesnou časovou orientaci v OpenAI Vision API
-        content: List[Dict[str, Any]] = []
-        for ts_sec, pil_img in frames:
-            b64 = _pil_to_jpeg_base64(pil_img, quality=80)
-            content.append({"type": "text", "text": f"Frame [{format_tc_mmss(ts_sec)}]:"})
-            content.append({
-                "type": "image_url",
-                "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
-            })
-        content.append({"type": "text", "text": prompt})
-
         url = f"{self.base_url}/chat/completions"
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
-        payload_full: Dict[str, Any] = {
-            "model": chosen_model,
-            "messages": [{"role": "user", "content": content}],
-            "temperature": temperature,
-            "top_p": 0.9,
-            "max_tokens": max_tokens,
-            "chat_template_kwargs": {"enable_thinking": False},
-            "reasoning_effort": "none",
-        }
-        payload_std: Dict[str, Any] = {
-            "model": chosen_model,
-            "messages": [{"role": "user", "content": content}],
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-        }
 
-        resp = requests.post(url, json=payload_full, headers=headers, timeout=timeout)
-        if resp.status_code in (400, 422):
-            resp = requests.post(url, json=payload_std, headers=headers, timeout=timeout)
+        cur_frames = list(frames)
+        while True:
+            # Sestavit interleaved [časový popisek] + [JPEG snímek] pro přesnou časovou orientaci v OpenAI Vision API
+            content: List[Dict[str, Any]] = []
+            for ts_sec, pil_img in cur_frames:
+                b64 = _pil_to_jpeg_base64(pil_img, quality=80)
+                content.append({"type": "text", "text": f"Frame [{format_tc_mmss(ts_sec)}]:"})
+                content.append({
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
+                })
+            content.append({"type": "text", "text": prompt})
 
-        if resp.status_code != 200:
-            raise RuntimeError(
-                f"Lokální Vision server vrátil chybu HTTP {resp.status_code}: {resp.text[:500]}"
+            payload_full: Dict[str, Any] = {
+                "model": chosen_model,
+                "messages": [{"role": "user", "content": content}],
+                "temperature": temperature,
+                "top_p": 0.9,
+                "max_tokens": max_tokens,
+                "chat_template_kwargs": {"enable_thinking": False},
+                "reasoning_effort": "none",
+            }
+            payload_std: Dict[str, Any] = {
+                "model": chosen_model,
+                "messages": [{"role": "user", "content": content}],
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            }
+
+            try:
+                resp = requests.post(url, json=payload_full, headers=headers, timeout=timeout)
+                if resp.status_code in (400, 422):
+                    resp = requests.post(url, json=payload_std, headers=headers, timeout=timeout)
+            except Exception as c_err:
+                if "timeout" in type(c_err).__name__.lower():
+                    raise RuntimeError(
+                        f"Lokální Vision server ({self.base_url}) neodpověděl do {timeout} s. "
+                        "Zkuste menší 'Max rozlišení' / kratší okno, nebo zkontrolujte, že model v Bionic/LM Studiu běží na GPU."
+                    ) from c_err
+                raise RuntimeError(
+                    f"Spojení s lokálním Vision serverem ({self.base_url}) selhalo: {c_err}\n"
+                    "👉 Spusťte v Bionic Studiu / LM Studiu lokální server (Developer → Start Server) a načtěte Vision model."
+                ) from c_err
+
+            if resp.status_code == 200:
+                break
+
+            err_text = (resp.text or "")[:600]
+            err_low = err_text.lower()
+
+            # Příliš mnoho snímků pro kontext GGUF modelu (výchozí LM Studio kontext je jen 4096 tokenů)
+            context_overflow = any(
+                tok in err_low
+                for tok in ("context", "n_ctx", "too many tokens", "token limit", "exceeds", "too long", "maximum")
             )
+            if resp.status_code in (400, 413, 422, 500) and context_overflow and len(cur_frames) > 4:
+                target_n = max(4, len(cur_frames) // 2)
+                keep_idx = sorted({round(i * (len(cur_frames) - 1) / (target_n - 1)) for i in range(target_n)})
+                cur_frames = [cur_frames[i] for i in keep_idx]
+                continue
 
-        data = resp.json()
-        choices = data.get("choices", [])
+            if any(tok in err_low for tok in ("image", "vision", "mmproj", "multimodal", "image_url")):
+                raise RuntimeError(
+                    f"Model '{chosen_model}' na lokálním serveru nepodporuje obrázky (HTTP {resp.status_code}).\n"
+                    "👉 V Bionic Studiu / LM Studiu načtěte Vision model, např. 'Qwen3-VL-4B-Instruct' (GGUF včetně mmproj), "
+                    "a vyberte ho v poli 'Vision Model'.\n\n"
+                    f"Detail: {err_text}"
+                )
+            if context_overflow:
+                raise RuntimeError(
+                    f"Vstup se nevešel do kontextu modelu '{chosen_model}' (HTTP {resp.status_code}).\n"
+                    "👉 V Bionic Studiu / LM Studiu zvyšte 'Context Length' modelu alespoň na 16384, "
+                    "nebo zvolte nižší FPS / rozlišení.\n\n"
+                    f"Detail: {err_text}"
+                )
+            raise RuntimeError(f"Lokální Vision server vrátil chybu HTTP {resp.status_code}: {err_text}")
+
+        try:
+            data = resp.json()
+        except ValueError as json_err:
+            raise RuntimeError(f"Lokální Vision server vrátil neplatnou odpověď: {(resp.text or '')[:300]}") from json_err
+        choices = data.get("choices") or []
         if not choices:
             raise RuntimeError("Lokální Vision server vrátil prázdnou odpověď.")
-        raw_reply = choices[0].get("message", {}).get("content", "") or ""
+        raw_reply = (choices[0].get("message") or {}).get("content", "") or ""
+        if isinstance(raw_reply, list):
+            raw_reply = "".join(
+                part.get("text", "") for part in raw_reply if isinstance(part, dict)
+            )
         return BionicStudioClient.clean_llm_reply(raw_reply), chosen_model
 
 
@@ -1121,7 +1215,8 @@ class LocalTransformersVLMBackend:
             mode_tag = "4-bit NF4" if (use_cuda and want_4bit) else ("CUDA BF16/FP16" if use_cuda else "CPU")
             progress_callback(
                 0.05,
-                f"Načítám lokální VLM model '{model_id}' ({mode_tag}) do models_cache/hf_vlm...",
+                f"Načítám lokální VLM model '{model_id}' ({mode_tag}) — při prvním spuštění se stahuje "
+                f"několik GB do models_cache/hf_vlm, může to trvat i desítky minut...",
             )
 
         if use_cuda:
@@ -1779,8 +1874,9 @@ class VideoVisualAnalyzer:
                 audio_segments = [{"start": 0.0, "end": 0.0, "text": f"[Chyba audio přepisu: {audio_err}]"}]
 
         if backend_type == BACKEND_OPENAI_SERVER:
-            if api_base_url:
+            if api_base_url and api_base_url.rstrip("/") != self.api_backend.base_url:
                 self.api_backend.base_url = api_base_url.rstrip("/")
+                self.api_backend.last_models = []  # nový server -> znovu načíst seznam modelů
             # Pro OpenAI API server držíme menší max_frames_per_window, aby nepřetekl kontext GGUF serveru
             eff_max_frames = min(max_frames_per_window, 24)
         else:
@@ -1790,7 +1886,10 @@ class VideoVisualAnalyzer:
         all_events: List[Dict[str, Any]] = []
         raw_window_outputs: List[Dict[str, Any]] = []
         used_model_name = resolve_vision_model_id(model_id)
+        if backend_type == BACKEND_OPENAI_SERVER and (not model_id or model_id in _HF_ONLY_MODEL_IDS):
+            used_model_name = "Auto (lokální Vision server)"
         prev_context = ""
+        window_errors: List[str] = []
 
         num_win = len(windows)
         for w_idx, (w_start, w_end) in enumerate(windows):
@@ -1805,14 +1904,19 @@ class VideoVisualAnalyzer:
                     f"[{format_tc_mmss(w_start)} - {format_tc_mmss(w_end)}]...",
                 )
 
-            frames, eff_fps = extract_video_frames_for_window(
-                video_path=video_path,
-                start_sec=w_start,
-                end_sec=w_end,
-                sample_fps=sample_fps,
-                max_side=max_side,
-                max_frames=eff_max_frames,
-            )
+            try:
+                frames, eff_fps = extract_video_frames_for_window(
+                    video_path=video_path,
+                    start_sec=w_start,
+                    end_sec=w_end,
+                    sample_fps=sample_fps,
+                    max_side=max_side,
+                    max_frames=eff_max_frames,
+                )
+            except Exception as frame_err:
+                # Poškozený / nečitelný úsek videa nesmí shodit analýzu celého videa
+                window_errors.append(f"[{format_tc_mmss(w_start)} - {format_tc_mmss(w_end)}] {frame_err}")
+                continue
             if not frames:
                 continue
 
@@ -1873,6 +1977,11 @@ class VideoVisualAnalyzer:
             if parsed_events:
                 prev_context = " ".join(ev["description"] for ev in parsed_events[-2:])
 
+        if window_errors and not raw_window_outputs:
+            raise RuntimeError(
+                f"Z videa '{fname}' se nepodařilo vytáhnout žádné snímky k analýze:\n" + "\n".join(window_errors[:3])
+            )
+
         final_events = deduplicate_window_events(all_events)
         elapsed = round(time.time() - t0, 2)
 
@@ -1896,6 +2005,8 @@ class VideoVisualAnalyzer:
             "audio_transcript": audio_segments,
             "raw_windows": raw_window_outputs,
         }
+        if window_errors:
+            result["window_errors"] = window_errors
 
         if progress_callback:
             progress_callback(

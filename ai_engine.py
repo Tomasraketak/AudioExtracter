@@ -28,26 +28,44 @@ from subtitle_processor import (
 def _register_nvidia_dll_paths():
     """
     Zajistí, aby CTranslate2 / Faster-Whisper na Windows automaticky našel
-    CUDA 12 knihovny (cublas64_12.dll, cublasLt64_12.dll, cudart64_12.dll)
-    přímo z Bionic Studia / LM Studia nebo z Python venvu.
+    CUDA 12 knihovny (cublas64_12.dll, cublasLt64_12.dll, cudart64_12.dll):
+    přednostně z PyTorch (torch/lib), jinak z Bionic Studia / LM Studia nebo z nvidia balíčků ve venvu.
     """
     if os.name != "nt":
         return
 
     extra_dll_dirs = []
 
-    # 1. Bionic Studio / LM Studio CUDA 12 vendor knihovny
+    # 0. CUDA knihovny přibalené k PyTorch (torch/lib) — MUSÍ mít přednost.
+    #    Windows načte DLL se stejným jménem (cublas64_12.dll, cudart64_12.dll) do procesu jen jednou,
+    #    takže kdybychom zde přednačetli starší cuBLAS z Bionic/LM Studia, PyTorch (CUDA 12.8 pro RTX 50xx)
+    #    by pak při vizuální analýze dostal nekompatibilní knihovnu a padal (CUBLAS / „no kernel image“ chyby).
+    torch_lib_has_cuda = False
     try:
-        home = Path.home()
-        lms_backends = home / ".lmstudio" / "extensions" / "backends"
-        if lms_backends.is_dir():
-            for root, _, files in os.walk(lms_backends):
-                for f in files:
-                    if f.lower() in {"cublas64_12.dll", "cudart64_12.dll"}:
-                        extra_dll_dirs.append(root)
-                        break
+        import importlib.util
+        spec = importlib.util.find_spec("torch")
+        if spec is not None and spec.submodule_search_locations:
+            for loc in spec.submodule_search_locations:
+                torch_lib = os.path.join(loc, "lib")
+                if os.path.isfile(os.path.join(torch_lib, "cublas64_12.dll")):
+                    extra_dll_dirs.append(torch_lib)
+                    torch_lib_has_cuda = True
+                    break
     except Exception:
         pass
+
+    # 1. Bionic Studio / LM Studio CUDA 12 vendor knihovny (jen pokud PyTorch CUDA není nainstalován)
+    if not torch_lib_has_cuda:
+        try:
+            lms_backends = Path.home() / ".lmstudio" / "extensions" / "backends"
+            if lms_backends.is_dir():
+                for root, _, files in os.walk(lms_backends):
+                    for f in files:
+                        if f.lower() in {"cublas64_12.dll", "cudart64_12.dll"}:
+                            extra_dll_dirs.append(root)
+                            break
+        except Exception:
+            pass
 
     # 2. Případné nvidia balíčky ve venvu
     try:
@@ -61,9 +79,14 @@ def _register_nvidia_dll_paths():
     except Exception:
         pass
 
-    for bin_path in extra_dll_dirs:
+    # PATH prependujeme v opačném pořadí, aby první (preferovaný) adresář skončil na začátku PATH
+    for bin_path in reversed(extra_dll_dirs):
         if os.path.isdir(bin_path):
             os.environ["PATH"] = bin_path + os.pathsep + os.environ.get("PATH", "")
+
+    loaded_names: set = set()
+    for bin_path in extra_dll_dirs:
+        if os.path.isdir(bin_path):
             if hasattr(os, "add_dll_directory"):
                 try:
                     os.add_dll_directory(bin_path)
@@ -72,9 +95,12 @@ def _register_nvidia_dll_paths():
             try:
                 import ctypes
                 for dll_name in ("cudart64_12.dll", "cublasLt64_12.dll", "cublas64_12.dll"):
+                    if dll_name in loaded_names:
+                        continue
                     dll_full = os.path.join(bin_path, dll_name)
                     if os.path.isfile(dll_full):
                         ctypes.WinDLL(dll_full)
+                        loaded_names.add(dll_name)
             except Exception:
                 pass
 

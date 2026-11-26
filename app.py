@@ -53,6 +53,7 @@ from reels_engine import (
     render_reels_video_overlay,
 )
 from vision_engine import (
+    VISION_SERVER_MODEL_KEYWORDS,
     BACKEND_HF_LOCAL,
     BACKEND_OPENAI_SERVER,
     PROMPT_MODE_AI_EDITING,
@@ -84,6 +85,51 @@ if os.name == "nt":
         pass
 
 SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "settings.json")
+APP_ERROR_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app_errors.log")
+
+
+def _log_app_error(text: str):
+    """Zapíše chybu do app_errors.log (pod pythonw.exe neexistuje konzole, kam by se traceback vypsal)."""
+    try:
+        import datetime
+        with open(APP_ERROR_LOG, "a", encoding="utf-8") as f:
+            f.write(f"\n===== {datetime.datetime.now().isoformat(timespec='seconds')} =====\n{text.rstrip()}\n")
+    except Exception:
+        pass
+
+
+# Pod pythonw.exe (zástupce na Ploše / run.bat) jsou sys.stdout a sys.stderr None. Knihovny jako
+# HuggingFace Transformers, tqdm nebo Faster-Whisper pak při výpisu průběhu padají na
+# „'NoneType' object has no attribute 'write'“. Přesměrujeme je proto do log souboru / do prázdna.
+# Výstup konzole se ukládá do app_console.log (přepisuje se při každém spuštění).
+if sys.stderr is None or sys.stdout is None:
+    try:
+        _console_stream = open(
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "app_console.log"),
+            "w",
+            encoding="utf-8",
+            errors="replace",
+            buffering=1,
+        )
+    except Exception:
+        _console_stream = open(os.devnull, "w", encoding="utf-8")
+    if sys.stdout is None:
+        sys.stdout = _console_stream
+    if sys.stderr is None:
+        sys.stderr = _console_stream
+
+
+def _thread_excepthook(args):
+    if args.exc_type is SystemExit:
+        return
+    import traceback
+    _log_app_error(
+        f"Výjimka ve vlákně {getattr(args.thread, 'name', '?')}:\n"
+        + "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback))
+    )
+
+
+threading.excepthook = _thread_excepthook
 
 SUPPORTED_VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".flv", ".wmv", ".m4v", ".ts"}
 SUPPORTED_AUDIO_EXTS = {".mp3", ".aac", ".m4a", ".wav", ".flac", ".ogg", ".opus", ".wma"}
@@ -178,10 +224,30 @@ class BionicMediaStudioApp(BaseWindow):
         self._setup_drag_and_drop()
         self.protocol("WM_DELETE_WINDOW", self._on_closing)
 
-        # Automatický test Bionic Studio připojení, detekce hardwaru a Vision AI backendu na pozadí
-        threading.Thread(target=self._refresh_bionic_status_bg, daemon=True).start()
-        threading.Thread(target=self._refresh_hardware_badge_bg, daemon=True).start()
-        threading.Thread(target=self._refresh_vision_status_bg, daemon=True).start()
+        # Automatický test Bionic Studio připojení, detekce hardwaru a Vision AI backendu na pozadí.
+        # Spouští se až po startu mainloop (self.after), jinak `self.after()` z vlákna padá na
+        # „RuntimeError: main thread is not in main loop“ a stavové štítky zůstanou viset.
+        self.after(200, lambda: threading.Thread(target=self._refresh_bionic_status_bg, daemon=True).start())
+        self.after(250, lambda: threading.Thread(target=self._refresh_hardware_badge_bg, daemon=True).start())
+        self.after(300, self._start_vision_status_refresh)
+
+    def report_callback_exception(self, exc, val, tb):
+        """Neošetřená chyba v Tk callbacku: zalogovat a ukázat ji místo tichého „zaseknutí“ pod pythonw.exe."""
+        import traceback
+        details = "".join(traceback.format_exception(exc, val, tb))
+        _log_app_error(details)
+        try:
+            if self.is_busy:
+                self._set_busy(False, f"❌ Neočekávaná chyba: {val}")
+        except Exception:
+            pass
+        try:
+            messagebox.showerror(
+                "Neočekávaná chyba",
+                f"{exc.__name__}: {val}\n\nPodrobnosti byly zapsány do:\n{APP_ERROR_LOG}",
+            )
+        except Exception:
+            pass
 
     def _on_closing(self):
         self._save_settings()
@@ -1714,7 +1780,7 @@ class BionicMediaStudioApp(BaseWindow):
             width=74,
             height=26,
             font=ctk.CTkFont(size=11),
-            command=lambda: threading.Thread(target=self._refresh_vision_status_bg, daemon=True).start(),
+            command=lambda: self._start_vision_status_refresh(force=True),
         ).grid(row=0, column=1)
 
         # Podpanel A: Přímý lokální HuggingFace / PyTorch CUDA GPU
@@ -3744,27 +3810,45 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
             self.vision_hf_frame.grid_remove()
             self.vision_api_frame.grid()
         if refresh:
-            threading.Thread(target=self._refresh_vision_status_bg, daemon=True).start()
+            self._start_vision_status_refresh()
 
-    def _refresh_vision_status_bg(self):
-        if self._is_vision_hf_backend():
-            deps = check_local_vlm_dependencies()
-            txt = deps["status_text"]
-            color = ("#15803d", "#4ade80") if deps["ready"] else ("#b91c1c", "#f87171")
-            self.after(0, lambda t=txt, c=color: self.lbl_vision_backend_status.configure(text=t, text_color=c))
-        else:
-            url = self.entry_vision_api_url.get().strip()
-            if url:
-                self.visual_analyzer.api_backend.base_url = url.rstrip("/")
-            ok, msg, models = self.visual_analyzer.api_backend.check_connection()
+    def _start_vision_status_refresh(self, force: bool = False):
+        """Načte hodnoty z widgetů v hlavním (Tk) vlákně a samotné ověření pustí na pozadí."""
+        use_hf = self._is_vision_hf_backend()
+        api_url = self.entry_vision_api_url.get().strip()
+        self.lbl_vision_backend_status.configure(
+            text="🔄 Ověřuji lokální Vision AI prostředí...",
+            text_color=("gray30", "#94a3b8"),
+        )
+        threading.Thread(
+            target=self._refresh_vision_status_bg,
+            args=(use_hf, api_url, force),
+            daemon=True,
+        ).start()
+
+    def _refresh_vision_status_bg(self, use_hf: bool = True, api_url: str = "", force: bool = False):
+        try:
+            if use_hf:
+                deps = check_local_vlm_dependencies(force_refresh=force)
+                txt = deps["status_text"]
+                color = ("#15803d", "#4ade80") if deps["ready"] else ("#b91c1c", "#f87171")
+                self.after(0, lambda t=txt, c=color: self.lbl_vision_backend_status.configure(text=t, text_color=c))
+                return
+
+            api = self.visual_analyzer.api_backend
+            if api_url and api_url.rstrip("/") != api.base_url:
+                api.base_url = api_url.rstrip("/")
+                api.last_models = []
+            ok, msg, models = api.check_connection()
             color = ("#15803d", "#4ade80") if ok else ("#b91c1c", "#f87171")
             prefix = "🟢 " if ok else "🔴 "
+            resolved_url = api.base_url
 
             def _upd_api():
                 self.lbl_vision_backend_status.configure(text=prefix + msg, text_color=color)
-                if ok and self.entry_vision_api_url.get().strip() != self.visual_analyzer.api_backend.base_url:
+                if ok and self.entry_vision_api_url.get().strip() != resolved_url:
                     self.entry_vision_api_url.delete(0, "end")
-                    self.entry_vision_api_url.insert(0, self.visual_analyzer.api_backend.base_url)
+                    self.entry_vision_api_url.insert(0, resolved_url)
                 if models:
                     opts = ["Auto (Qwen3-VL / CapRL)"] + models
                     cur = self.combo_vision_api_model.get()
@@ -3772,6 +3856,17 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
                     self.combo_vision_api_model.set(cur if cur in opts else opts[0])
 
             self.after(0, _upd_api)
+        except Exception as e:
+            err_s = str(e)
+            try:
+                self.after(
+                    0,
+                    lambda: self.lbl_vision_backend_status.configure(
+                        text=f"🔴 Ověření selhalo: {err_s[:160]}", text_color=("#b91c1c", "#f87171")
+                    ),
+                )
+            except Exception:
+                pass
 
     def _on_pick_vision_folder(self):
         d = filedialog.askdirectory(title="Vyberte složku s videi pro dávkový vizuální AI log")
@@ -3862,6 +3957,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
         use_hf = self._is_vision_hf_backend()
         backend_type = BACKEND_HF_LOCAL if use_hf else BACKEND_OPENAI_SERVER
 
+        api_url_entry = self.entry_vision_api_url.get().strip()
         if use_hf:
             custom_mdl = self.entry_vision_custom_model.get().strip()
             model_id = custom_mdl if custom_mdl else resolve_vision_model_id(self.combo_vision_hf_model.get())
@@ -3924,14 +4020,60 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
                 body = video_log_to_markdown(res)
                 self.after(0, lambda h=header_txt, b=body: self._append_vision_live(h + b + "\n"))
 
+        def _preflight_backend() -> tuple[str, str | None, str | None]:
+            """
+            Ověří zvolený engine DŘÍV, než se spustí detekce střihů / Whisper přepis, aby analýza
+            nepadala až po minutách práce. Když chybí PyTorch, ale běží lokální Vision server
+            (Bionic / LM Studio), automaticky se přepne na něj.
+            """
+            api = self.visual_analyzer.api_backend
+            if backend_type == BACKEND_HF_LOCAL:
+                self.after(0, lambda: self.lbl_status.configure(text="🔄 Ověřuji PyTorch / CUDA prostředí..."))
+                deps = check_local_vlm_dependencies()
+                if deps["ready"]:
+                    return backend_type, model_id, api_url
+                if api_url_entry and api_url_entry.rstrip("/") != api.base_url:
+                    api.base_url = api_url_entry.rstrip("/")
+                    api.last_models = []
+                ok, _msg, models = api.check_connection()
+                vision_models = [
+                    m for m in models if any(k in m.lower() for k in VISION_SERVER_MODEL_KEYWORDS)
+                ]
+                if ok and vision_models:
+                    note = (
+                        "⚠️ PyTorch / Transformers pro přímý GPU režim nejsou nainstalované "
+                        f"({', '.join(deps['missing']) or 'transformers'}).\n"
+                        f"➡️ Automaticky používám lokální Vision server {api.base_url} (model: {vision_models[0]}).\n\n"
+                    )
+                    self.after(0, lambda n=note: self._append_vision_live(n))
+                    return BACKEND_OPENAI_SERVER, None, api.base_url
+                raise RuntimeError(
+                    "Pro engine '🤗 Lokální GPU (PyTorch)' chybí knihovny: "
+                    f"{', '.join(deps['missing']) or 'transformers>=4.57.0'}.\n\n"
+                    "👉 Řešení 1: Zavřete aplikaci a jednou spusťte 'setup_vision_ai.bat' ve složce programu.\n"
+                    "👉 Řešení 2: Přepněte engine na '🖥️ Lokální API Server' a v Bionic Studiu / LM Studiu "
+                    "načtěte Vision model (např. Qwen3-VL-4B-Instruct) a spusťte server."
+                )
+
+            if api_url and api_url.rstrip("/") != api.base_url:
+                api.base_url = api_url.rstrip("/")
+            ok, msg, _models = api.check_connection()
+            if not ok:
+                raise RuntimeError(
+                    f"{msg}\n\n👉 V Bionic Studiu / LM Studiu spusťte lokální server (Developer → Start Server) "
+                    "a načtěte Vision model (např. Qwen3-VL-4B-Instruct), pak klikněte na '🔄 Ověřit'."
+                )
+            return backend_type, model_id, api.base_url
+
         def _worker():
             try:
+                eff_backend, eff_model_id, eff_api_url = _preflight_backend()
                 if len(video_paths) == 1:
                     res = self.visual_analyzer.analyze_video(
                         video_path=video_paths[0],
-                        backend_type=backend_type,
-                        model_id=model_id or "internlm/CapRL-Video-4B",
-                        api_base_url=api_url,
+                        backend_type=eff_backend,
+                        model_id=eff_model_id or "internlm/CapRL-Video-4B",
+                        api_base_url=eff_api_url,
                         precision=precision,
                         prompt_mode=prompt_mode,
                         output_language=out_lang,
@@ -3964,9 +4106,9 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
                         progress_callback=_on_prog,
                         video_done_callback=_on_video_done,
                         cancel_event=self.cancel_event,
-                        backend_type=backend_type,
-                        model_id=model_id or "internlm/CapRL-Video-4B",
-                        api_base_url=api_url,
+                        backend_type=eff_backend,
+                        model_id=eff_model_id or "internlm/CapRL-Video-4B",
+                        api_base_url=eff_api_url,
                         precision=precision,
                         prompt_mode=prompt_mode,
                         output_language=out_lang,
@@ -3983,18 +4125,27 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
                     )
 
                 def _finish():
+                    try:
+                        _finish_inner()
+                    except Exception as fin_err:
+                        import traceback
+                        _log_app_error("Chyba při zobrazení výsledků vizuální analýzy:\n" + traceback.format_exc())
+                        self._set_busy(False, f"⚠️ Analýza doběhla, ale zobrazení výsledků selhalo: {fin_err}")
+
+                def _finish_inner():
                     self.visual_results = results
                     self._render_vision_results_text()
                     total_ev = sum(len(r.get("events", [])) for r in results)
                     total_cuts = sum(len(r.get("scene_cuts", [])) for r in results)
                     total_dur = sum(float(r.get("duration_sec", 0.0)) for r in results)
+                    all_ok = bool(results) and not errors
                     self.lbl_vision_stats.configure(
                         text=(
-                            f"🟢 Hotovo: {len(results)}/{len(video_paths)} videí  •  "
+                            f"{'🟢' if all_ok else '🟠'} Hotovo: {len(results)}/{len(video_paths)} videí  •  "
                             f"Stopáž: {format_tc_mmss(total_dur)}  •  "
                             f"Události: {total_ev}  •  Střihy: {total_cuts}"
                         ),
-                        text_color=("#15803d", "#4ade80"),
+                        text_color=("#15803d", "#4ade80") if all_ok else ("#b45309", "#fbbf24"),
                     )
                     self.progress_bar.set(1.0 if results and not errors else 0.0)
 
@@ -4021,12 +4172,17 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
 
                 self.after(0, _finish)
             except Exception as e:
-                err_s = str(e)
+                import traceback
+                err_s = str(e) or type(e).__name__
+                if not self.cancel_event.is_set():
+                    _log_app_error("Chyba vizuální analýzy:\n" + traceback.format_exc())
 
                 def _err():
                     self.progress_bar.set(0.0)
-                    self._set_busy(False, f"❌ Chyba vizuální analýzy: {err_s}")
-                    self.lbl_vision_stats.configure(text=f"❌ {err_s[:120]}", text_color=("#b91c1c", "#f87171"))
+                    self._set_busy(False, f"❌ Chyba vizuální analýzy: {err_s.splitlines()[0][:200]}")
+                    self.lbl_vision_stats.configure(
+                        text=f"❌ {err_s.splitlines()[0][:140]}", text_color=("#b91c1c", "#f87171")
+                    )
                     if not self.cancel_event.is_set():
                         messagebox.showerror("Chyba vizuální analýzy", err_s)
 
