@@ -2,6 +2,7 @@ import os
 import re
 import gc
 import io
+import sys
 import json
 import time
 import base64
@@ -9,10 +10,16 @@ import shutil
 import inspect
 import tempfile
 import threading
+import contextlib
 import subprocess
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from PIL import Image
+
+# Na Windows (WDDM) omezit fragmentaci CUDA alokátoru ještě před importem PyTorch
+# (`expandable_segments` není na Windows podporováno; `max_split_size_mb` ano).
+if os.name == "nt":
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:256,garbage_collection_threshold:0.8")
 
 try:
     import requests
@@ -856,6 +863,72 @@ class OpenAIVisionServerBackend:
         return BionicStudioClient.clean_llm_reply(raw_reply), chosen_model
 
 
+def _parse_version_tuple(version_str: str) -> Tuple[int, ...]:
+    """Bezpečně vytáhne numerickou verzi (např. '5.24.1' -> (5, 24, 1))."""
+    nums = re.findall(r"\d+", str(version_str or ""))
+    return tuple(int(n) for n in nums[:3]) if nums else (0, 0, 0)
+
+
+def _is_cuda_oom_error(exc: BaseException) -> bool:
+    """Rozpozná CUDA / GPU Out-Of-Memory výjimku (torch.OutOfMemoryError i RuntimeError)."""
+    cls_name = type(exc).__name__.lower()
+    if "outofmemory" in cls_name:
+        return True
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "cuda out of memory",
+            "out of memory",
+            "cublas_status_alloc_failed",
+            "cuda error: out of memory",
+        )
+    )
+
+
+@contextlib.contextmanager
+def _disable_transformers_allocator_warmup():
+    """
+    Dočasně vypne `caching_allocator_warmup` v HuggingFace `transformers` (>=4.50 / 5.x).
+    Warmup se před načtením první vrstvy pokouší alokovat JEDEN obří souvislý blok VRAM
+    (např. 5–10+ GiB přes `torch.empty`), což na Windows (WDDM) při fragmentaci od DWM/prohlížeče
+    selhává s `CUDA out of memory` i když je 14+ GiB volných (a PyTorch má alokováno 0 bajtů),
+    a v transformers 5.x navíc může padat i při 4-bit bitsandbytes načítání.
+    Vypnutí warmup nijak nemění výsledky modelu — váhy se načtou čistě po jednotlivých tenzorech.
+    """
+    def _noop_warmup(*args, **kwargs):
+        return None
+
+    for mod_name in ("transformers.modeling_utils", "transformers.core_model_loading"):
+        try:
+            __import__(mod_name)
+        except Exception:
+            pass
+
+    patched: List[Tuple[Any, str, Any]] = []
+    for mod_name, mod in list(sys.modules.items()):
+        if mod is None:
+            continue
+        if mod_name != "transformers" and not mod_name.startswith("transformers."):
+            continue
+        for attr in ("caching_allocator_warmup", "_caching_allocator_warmup"):
+            orig = getattr(mod, attr, None)
+            if callable(orig):
+                try:
+                    setattr(mod, attr, _noop_warmup)
+                    patched.append((mod, attr, orig))
+                except Exception:
+                    pass
+    try:
+        yield
+    finally:
+        for mod, attr, orig in patched:
+            try:
+                setattr(mod, attr, orig)
+            except Exception:
+                pass
+
+
 class LocalTransformersVLMBackend:
     """
     Přímý lokální HuggingFace / PyTorch CUDA backend pro:
@@ -863,8 +936,9 @@ class LocalTransformersVLMBackend:
     - `Qwen/Qwen3-VL-4B-Instruct`, `Qwen/Qwen3-VL-8B-Instruct`, `Qwen/Qwen3-VL-2B-Instruct`
     - Libovolný lokální adresář se staženým Qwen3-VL / CapRL checkpointem.
 
-    Podporuje BF16/FP16 na RTX 5060 Ti 16GB i volitelnou 4-bit NF4 kvantizaci (`bitsandbytes`),
-    ukládá modely lokálně do `models_cache/hf_vlm` a umí kdykoliv čistě uvolnit VRAM (`unload()`).
+    Podporuje BF16/FP16 na RTX 5060 Ti 16GB i 4-bit NF4 kvantizaci (`bitsandbytes`),
+    obchází agresivní `caching_allocator_warmup` na Windows (WDDM), automaticky umí
+    přepnout z BF16 na 4-bit NF4 při nedostatku VRAM a umí kdykoliv čistě uvolnit VRAM (`unload()`).
     """
 
     def __init__(self, cache_dir: Optional[str] = None):
@@ -874,6 +948,7 @@ class LocalTransformersVLMBackend:
         self._model = None
         self._processor = None
         self._loaded_key: Optional[str] = None
+        self._effective_4bit: bool = False
 
     def is_loaded(self) -> bool:
         return self._model is not None
@@ -883,6 +958,7 @@ class LocalTransformersVLMBackend:
         self._model = None
         self._processor = None
         self._loaded_key = None
+        self._effective_4bit = False
         gc.collect()
         try:
             import torch
@@ -892,11 +968,104 @@ class LocalTransformersVLMBackend:
         except Exception:
             pass
 
+    def _format_oom_guidance(self, exc: BaseException, model_id: str, is_4bit: bool) -> str:
+        vram_note = ""
+        try:
+            import torch
+            if torch.cuda.is_available():
+                free_b, total_b = torch.cuda.mem_get_info(0)
+                vram_note = (
+                    f" (volná VRAM: {free_b / (1024 ** 3):.2f} GiB / "
+                    f"{total_b / (1024 ** 3):.2f} GiB)"
+                )
+        except Exception:
+            pass
+
+        tips = [
+            "1) Zavřete ostatní aplikace využívající GPU (např. DaVinci Resolve, Bionic/LM Studio s jiným modelem, více oken prohlížeče).",
+            "2) Snižte 'Max rozlišení' na 448 px nebo zkraťte 'Okno (s)' na 30 s.",
+        ]
+        if not is_4bit:
+            tips.insert(0, "0) Přepněte přesnost modelu na '4-bit NF4' (spotřebuje jen ~4,5 GB VRAM).")
+        return (
+            f"Nedostatek GPU VRAM pro lokální model '{model_id}'{vram_note}.\n\n"
+            f"👉 Doporučení:\n" + "\n".join(tips) + f"\n\nTechnický detail: {exc}"
+        )
+
+    def _load_model_once(
+        self,
+        model_cls: Any,
+        transformers_mod: Any,
+        torch_mod: Any,
+        model_id: str,
+        use_cuda: bool,
+        want_4bit: bool,
+        dtype: Any,
+    ):
+        load_kwargs: Dict[str, Any] = {
+            "cache_dir": self.cache_dir,
+            "trust_remote_code": True,
+            "low_cpu_mem_usage": True,
+        }
+
+        # Kompatibilita `dtype` vs `torch_dtype` mezi transformers 4.56+/5.x a staršími verzemi
+        try:
+            sig_params = inspect.signature(model_cls.from_pretrained).parameters
+        except Exception:
+            sig_params = {}
+        use_new_dtype = (
+            "dtype" in sig_params
+            or _parse_version_tuple(getattr(transformers_mod, "__version__", "")) >= (4, 56)
+        )
+        if use_new_dtype:
+            load_kwargs["dtype"] = dtype
+        else:
+            load_kwargs["torch_dtype"] = dtype
+
+        if use_cuda:
+            # Na 1 GPU (např. RTX 5060 Ti 16GB) načíst celý model přímo na cuda:0 bez rozštěpení vision_tower na CPU
+            try:
+                dev_count = int(torch_mod.cuda.device_count())
+            except Exception:
+                dev_count = 1
+            load_kwargs["device_map"] = {"": 0} if dev_count == 1 else "auto"
+            # SDPA využívá nativní PyTorch Flash/Memory-Efficient Attention kernel -> dramaticky nižší VRAM při videu
+            load_kwargs["attn_implementation"] = "sdpa"
+            if want_4bit:
+                bnb_cfg_cls = getattr(transformers_mod, "BitsAndBytesConfig")
+                load_kwargs["quantization_config"] = bnb_cfg_cls(
+                    load_in_4bit=True,
+                    bnb_4bit_quant_type="nf4",
+                    bnb_4bit_use_double_quant=True,
+                    bnb_4bit_compute_dtype=dtype,
+                )
+
+        # Vypnout `caching_allocator_warmup` po dobu `from_pretrained` (oprava Windows WDDM OOM při 0 B alokováno)
+        with _disable_transformers_allocator_warmup():
+            try:
+                return model_cls.from_pretrained(model_id, **load_kwargs)
+            except TypeError as type_err:
+                err_txt = str(type_err).lower()
+                retried = False
+                if "attn_implementation" in err_txt and "attn_implementation" in load_kwargs:
+                    load_kwargs.pop("attn_implementation", None)
+                    retried = True
+                if "dtype" in err_txt and "dtype" in load_kwargs:
+                    load_kwargs["torch_dtype"] = load_kwargs.pop("dtype")
+                    retried = True
+                if "low_cpu_mem_usage" in err_txt and "low_cpu_mem_usage" in load_kwargs:
+                    load_kwargs.pop("low_cpu_mem_usage", None)
+                    retried = True
+                if retried:
+                    return model_cls.from_pretrained(model_id, **load_kwargs)
+                raise
+
     def _load_model(
         self,
         model_id: str,
         precision: str = "auto",
         progress_callback: Optional[Callable[[float, str], None]] = None,
+        force_4bit: bool = False,
     ):
         deps = check_local_vlm_dependencies()
         if not deps["ready"]:
@@ -909,7 +1078,8 @@ class LocalTransformersVLMBackend:
 
         load_key = f"{model_id}::{precision}"
         if self._model is not None and self._loaded_key == load_key:
-            return
+            if not force_4bit or self._effective_4bit:
+                return
 
         # Uvolnit předchozí model z VRAM před načtením nového
         if self._model is not None:
@@ -927,11 +1097,8 @@ class LocalTransformersVLMBackend:
         if model_cls is None:
             raise RuntimeError("Nainstalovaná verze knihovny `transformers` nepodporuje Qwen3-VL. Aktualizujte přes `pip install -U transformers>=4.57.0`.")
 
-        if progress_callback:
-            progress_callback(0.05, f"Načítám lokální VLM model '{model_id}' (první spuštění stáhne váhy do models_cache/hf_vlm)...")
-
         use_cuda = torch.cuda.is_available() and "cpu" not in precision.lower()
-        want_4bit = "4-bit" in precision.lower() or "4bit" in precision.lower()
+        want_4bit = force_4bit or ("4-bit" in precision.lower() or "4bit" in precision.lower())
         want_fp16 = "fp16" in precision.lower()
 
         if use_cuda:
@@ -944,39 +1111,76 @@ class LocalTransformersVLMBackend:
         else:
             dtype = torch.float32
 
-        load_kwargs: Dict[str, Any] = {
-            "cache_dir": self.cache_dir,
-            "trust_remote_code": True,
-        }
-        # Kompatibilita dtype vs torch_dtype mezi transformers 4.5x a 5.x
-        sig_params = inspect.signature(model_cls.from_pretrained).parameters
-        if "dtype" in sig_params:
-            load_kwargs["dtype"] = dtype
-        else:
-            load_kwargs["torch_dtype"] = dtype
+        if use_cuda and want_4bit and not deps["bitsandbytes_ok"]:
+            raise RuntimeError(
+                "Pro 4-bit kvantizaci není nainstalována knihovna `bitsandbytes`. "
+                "Zvolte 'Auto BF16' nebo spusťte `pip install bitsandbytes`."
+            )
+
+        if progress_callback:
+            mode_tag = "4-bit NF4" if (use_cuda and want_4bit) else ("CUDA BF16/FP16" if use_cuda else "CPU")
+            progress_callback(
+                0.05,
+                f"Načítám lokální VLM model '{model_id}' ({mode_tag}) do models_cache/hf_vlm...",
+            )
 
         if use_cuda:
-            load_kwargs["device_map"] = "auto"
-            if want_4bit:
-                if not deps["bitsandbytes_ok"]:
-                    raise RuntimeError(
-                        "Pro 4-bit kvantizaci není nainstalována knihovna `bitsandbytes`. "
-                        "Zvolte 'Auto BF16' nebo spusťte `pip install bitsandbytes`."
-                    )
-                from transformers import BitsAndBytesConfig
-                load_kwargs["quantization_config"] = BitsAndBytesConfig(
-                    load_in_4bit=True,
-                    bnb_4bit_quant_type="nf4",
-                    bnb_4bit_use_double_quant=True,
-                    bnb_4bit_compute_dtype=dtype,
-                )
+            gc.collect()
+            torch.cuda.empty_cache()
 
         self._processor = AutoProcessor.from_pretrained(
             model_id,
             cache_dir=self.cache_dir,
             trust_remote_code=True,
         )
-        self._model = model_cls.from_pretrained(model_id, **load_kwargs)
+
+        try:
+            self._model = self._load_model_once(
+                model_cls=model_cls,
+                transformers_mod=transformers,
+                torch_mod=torch,
+                model_id=model_id,
+                use_cuda=use_cuda,
+                want_4bit=want_4bit,
+                dtype=dtype,
+            )
+            self._effective_4bit = bool(use_cuda and want_4bit)
+        except Exception as load_err:
+            if use_cuda and _is_cuda_oom_error(load_err):
+                self.unload()
+                if not want_4bit and deps["bitsandbytes_ok"]:
+                    if progress_callback:
+                        progress_callback(
+                            0.08,
+                            f"⚠️ Nedostatek volné VRAM pro BF16 — automaticky přepínám '{model_id}' na 4-bit NF4 (~4,5 GB VRAM)...",
+                        )
+                    self._processor = AutoProcessor.from_pretrained(
+                        model_id,
+                        cache_dir=self.cache_dir,
+                        trust_remote_code=True,
+                    )
+                    try:
+                        self._model = self._load_model_once(
+                            model_cls=model_cls,
+                            transformers_mod=transformers,
+                            torch_mod=torch,
+                            model_id=model_id,
+                            use_cuda=True,
+                            want_4bit=True,
+                            dtype=dtype,
+                        )
+                        self._effective_4bit = True
+                    except Exception as retry_err:
+                        self.unload()
+                        if _is_cuda_oom_error(retry_err):
+                            raise RuntimeError(self._format_oom_guidance(retry_err, model_id, is_4bit=True)) from retry_err
+                        raise
+                else:
+                    raise RuntimeError(self._format_oom_guidance(load_err, model_id, is_4bit=want_4bit)) from load_err
+            else:
+                self.unload()
+                raise
+
         self._model.eval()
         self._loaded_key = load_key
 
@@ -1064,6 +1268,63 @@ class LocalTransformersVLMBackend:
                 return_tensors="pt",
             )
 
+    def _run_generate_on_frames(
+        self,
+        torch_mod: Any,
+        frames: List[Tuple[float, Image.Image]],
+        prompt: str,
+        sample_fps: float,
+        window_duration_sec: float,
+        temperature: float,
+        max_new_tokens: int,
+    ) -> str:
+        inputs = self._prepare_inputs(
+            frames=frames,
+            prompt=prompt,
+            sample_fps=sample_fps,
+            window_duration_sec=window_duration_sec,
+        )
+        device = getattr(self._model, "device", None)
+        if device is None or str(device) == "meta":
+            try:
+                device = next(self._model.parameters()).device
+            except Exception:
+                device = None
+        if device is not None and str(device) != "meta":
+            inputs = {k: (v.to(device) if hasattr(v, "to") else v) for k, v in inputs.items()}
+
+        gen_kwargs: Dict[str, Any] = {
+            "max_new_tokens": int(max_new_tokens),
+            "repetition_penalty": 1.05,
+            "use_cache": True,
+        }
+        if temperature and temperature > 0.05:
+            gen_kwargs["do_sample"] = True
+            gen_kwargs["temperature"] = float(temperature)
+            gen_kwargs["top_p"] = 0.9
+        else:
+            gen_kwargs["do_sample"] = False
+
+        generated_ids = None
+        try:
+            with torch_mod.inference_mode():
+                generated_ids = self._model.generate(**inputs, **gen_kwargs)
+
+            in_ids = inputs["input_ids"]
+            trimmed = [out_ids[len(inp):] for inp, out_ids in zip(in_ids, generated_ids)]
+            decoded = self._processor.batch_decode(
+                trimmed,
+                skip_special_tokens=True,
+                clean_up_tokenization_spaces=False,
+            )
+            return decoded[0] if decoded else ""
+        finally:
+            del inputs
+            if generated_ids is not None:
+                del generated_ids
+            if torch_mod.cuda.is_available():
+                torch_mod.cuda.empty_cache()
+
     def describe_window(
         self,
         frames: List[Tuple[float, Image.Image]],
@@ -1080,43 +1341,89 @@ class LocalTransformersVLMBackend:
 
         import torch
 
-        inputs = self._prepare_inputs(
-            frames=frames,
-            prompt=prompt,
-            sample_fps=sample_fps,
-            window_duration_sec=window_duration_sec,
-        )
-        device = getattr(self._model, "device", None)
-        if device is not None:
-            inputs = {k: (v.to(device) if hasattr(v, "to") else v) for k, v in inputs.items()}
+        try:
+            raw_reply = self._run_generate_on_frames(
+                torch_mod=torch,
+                frames=frames,
+                prompt=prompt,
+                sample_fps=sample_fps,
+                window_duration_sec=window_duration_sec,
+                temperature=temperature,
+                max_new_tokens=max_new_tokens,
+            )
+        except Exception as infer_err:
+            if not _is_cuda_oom_error(infer_err):
+                raise
 
-        gen_kwargs: Dict[str, Any] = {
-            "max_new_tokens": int(max_new_tokens),
-            "repetition_penalty": 1.05,
-        }
-        if temperature and temperature > 0.05:
-            gen_kwargs["do_sample"] = True
-            gen_kwargs["temperature"] = float(temperature)
-            gen_kwargs["top_p"] = 0.9
-        else:
-            gen_kwargs["do_sample"] = False
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
-        with torch.inference_mode():
-            generated_ids = self._model.generate(**inputs, **gen_kwargs)
+            deps = check_local_vlm_dependencies()
+            recovered = False
+            raw_reply = ""
+            last_err: BaseException = infer_err
 
-        in_ids = inputs["input_ids"]
-        trimmed = [out_ids[len(inp):] for inp, out_ids in zip(in_ids, generated_ids)]
-        decoded = self._processor.batch_decode(
-            trimmed,
-            skip_special_tokens=True,
-            clean_up_tokenization_spaces=False,
-        )
-        raw_reply = decoded[0] if decoded else ""
+            # Pokus 1 o zotavení z OOM: pokud jsme běželi v BF16, přepnout na 4-bit NF4 (ušetří ~4,5 GB VRAM)
+            if torch.cuda.is_available() and not self._effective_4bit and deps.get("bitsandbytes_ok"):
+                if progress_callback:
+                    progress_callback(
+                        0.25,
+                        "⚠️ Nedostatek VRAM při zpracování videa v BF16 — automaticky přepínám na 4-bit NF4 a opakuji...",
+                    )
+                try:
+                    self._load_model(
+                        model_id=model_id,
+                        precision=precision,
+                        progress_callback=progress_callback,
+                        force_4bit=True,
+                    )
+                    raw_reply = self._run_generate_on_frames(
+                        torch_mod=torch,
+                        frames=frames,
+                        prompt=prompt,
+                        sample_fps=sample_fps,
+                        window_duration_sec=window_duration_sec,
+                        temperature=temperature,
+                        max_new_tokens=max_new_tokens,
+                    )
+                    recovered = True
+                except Exception as q4_err:
+                    last_err = q4_err
+                    if not _is_cuda_oom_error(q4_err):
+                        raise
 
-        # Průběžně čistit dočasné tenzory v CUDA cache mezi okny
-        del inputs, generated_ids, trimmed
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+            # Pokus 2 o zotavení z OOM: snížit hustotu snímků na polovinu pro toto okno
+            if not recovered and len(frames) > 8:
+                target_n = max(6, len(frames) // 2)
+                keep_idx = [round(i * (len(frames) - 1) / (target_n - 1)) for i in range(target_n)]
+                reduced_frames = [frames[i] for i in keep_idx]
+                reduced_fps = max(0.2, len(reduced_frames) / max(0.5, float(window_duration_sec)))
+                if progress_callback:
+                    progress_callback(
+                        0.30,
+                        f"⚠️ Úsporný režim VRAM: snižuji počet snímků v okně ({len(frames)} → {len(reduced_frames)}) a opakuji...",
+                    )
+                try:
+                    raw_reply = self._run_generate_on_frames(
+                        torch_mod=torch,
+                        frames=reduced_frames,
+                        prompt=prompt,
+                        sample_fps=reduced_fps,
+                        window_duration_sec=window_duration_sec,
+                        temperature=temperature,
+                        max_new_tokens=max_new_tokens,
+                    )
+                    recovered = True
+                except Exception as sub_err:
+                    last_err = sub_err
+                    if not _is_cuda_oom_error(sub_err):
+                        raise
+
+            if not recovered:
+                raise RuntimeError(
+                    self._format_oom_guidance(last_err, model_id, is_4bit=self._effective_4bit)
+                ) from last_err
 
         return BionicStudioClient.clean_llm_reply(raw_reply), model_id
 

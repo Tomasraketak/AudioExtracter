@@ -397,3 +397,217 @@ def test_auto_updater_up_to_date_and_offline_and_pull_with_pip(tmp_path, monkeyp
     assert any("pull" in c for c in calls_upd)
     assert any(str(pip_bin) in c for c in calls_upd)
 
+
+def test_disable_transformers_allocator_warmup_patches_and_restores(monkeypatch):
+    import types
+
+    calls = []
+
+    def _oom_warmup(*args, **kwargs):
+        calls.append("called")
+        raise RuntimeError("CUDA out of memory. Tried to allocate 5.27 GiB.")
+
+    fake_modeling = types.ModuleType("transformers.modeling_utils")
+    fake_modeling.caching_allocator_warmup = _oom_warmup
+    fake_core = types.ModuleType("transformers.core_model_loading")
+    fake_core.caching_allocator_warmup = _oom_warmup
+
+    monkeypatch.setitem(sys.modules, "transformers.modeling_utils", fake_modeling)
+    monkeypatch.setitem(sys.modules, "transformers.core_model_loading", fake_core)
+
+    with ve._disable_transformers_allocator_warmup():
+        assert fake_modeling.caching_allocator_warmup() is None
+        assert fake_core.caching_allocator_warmup() is None
+        assert calls == []
+
+    # Po opuštění kontextu se musí vrátit původní funkce (i kdyby uvnitř nastala výjimka)
+    assert fake_modeling.caching_allocator_warmup is _oom_warmup
+    assert fake_core.caching_allocator_warmup is _oom_warmup
+
+    with pytest.raises(ValueError):
+        with ve._disable_transformers_allocator_warmup():
+            assert fake_modeling.caching_allocator_warmup() is None
+            raise ValueError("boom")
+    assert fake_modeling.caching_allocator_warmup is _oom_warmup
+
+
+def test_local_hf_backend_transformers5_args_and_auto_4bit_oom_fallback(tmp_path, monkeypatch):
+    import contextlib
+    import types
+
+    class _FakeOutOfMemoryError(RuntimeError):
+        pass
+
+    _FakeOutOfMemoryError.__name__ = "OutOfMemoryError"
+
+    # Simulace PyTorch CUDA + Transformers 5.24.1 + bitsandbytes OK
+    fake_cuda = types.SimpleNamespace(
+        is_available=lambda: True,
+        is_bf16_supported=lambda: True,
+        device_count=lambda: 1,
+        empty_cache=lambda: None,
+        ipc_collect=lambda: None,
+        mem_get_info=lambda dev=0: (int(14.02 * 1024**3), int(15.93 * 1024**3)),
+    )
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = fake_cuda
+    fake_torch.bfloat16 = "bf16"
+    fake_torch.float16 = "fp16"
+    fake_torch.float32 = "fp32"
+    fake_torch.inference_mode = contextlib.nullcontext
+
+    load_calls = []
+    warmup_called = []
+
+    fake_modeling = types.ModuleType("transformers.modeling_utils")
+    fake_modeling.caching_allocator_warmup = lambda *a, **kw: warmup_called.append(True)
+
+    class _FakeModel:
+        device = "cuda:0"
+
+        def eval(self):
+            return self
+
+        def generate(self, **kwargs):
+            return [[1, 2, 99]]
+
+    class _FakeBnBConfig:
+        def __init__(self, **kw):
+            self.kw = kw
+
+    class _FakeModelCls:
+        @classmethod
+        def from_pretrained(cls, model_id, **kwargs):
+            # Simulace volání caching_allocator_warmup uvnitř transformers 5.x (musí být vypnuto!)
+            fake_modeling.caching_allocator_warmup(model_id)
+            load_calls.append(dict(kwargs))
+            if "quantization_config" not in kwargs:
+                raise _FakeOutOfMemoryError("CUDA out of memory. Tried to allocate 5.27 GiB.")
+            return _FakeModel()
+
+    class _FakeProcessorCls:
+        @classmethod
+        def from_pretrained(cls, model_id, **kwargs):
+            return cls()
+
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, **kw):
+            return "<prompt>"
+
+        def __call__(self, text=None, videos=None, video_metadata=None, do_sample_frames=None, **kw):
+            return {"input_ids": [[1, 2]]}
+
+        def batch_decode(self, seqs, **kw):
+            return ["[00:00 - 00:05] Test záběr po automatickém 4-bit fallbacku."]
+
+    fake_tf = types.ModuleType("transformers")
+    fake_tf.__version__ = "5.24.1"
+    fake_tf.Qwen3VLForConditionalGeneration = _FakeModelCls
+    fake_tf.AutoProcessor = _FakeProcessorCls
+    fake_tf.BitsAndBytesConfig = _FakeBnBConfig
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+    monkeypatch.setitem(sys.modules, "transformers.modeling_utils", fake_modeling)
+    monkeypatch.setattr(
+        ve,
+        "check_local_vlm_dependencies",
+        lambda: {"ready": True, "bitsandbytes_ok": True, "missing": []},
+    )
+
+    backend = ve.LocalTransformersVLMBackend(cache_dir=str(tmp_path))
+    prog_msgs = []
+    frames = [(0.0, Image.new("RGB", (32, 32))), (1.0, Image.new("RGB", (32, 32)))]
+    reply, used_mdl = backend.describe_window(
+        frames=frames,
+        prompt="Popiš video.",
+        model_id="internlm/CapRL-Video-4B",
+        precision="Auto BF16 (RTX 5060 Ti 16GB — Doporučeno)",
+        progress_callback=lambda f, m: prog_msgs.append(m),
+    )
+
+    assert used_mdl == "internlm/CapRL-Video-4B"
+    assert "4-bit fallbacku" in reply
+    # caching_allocator_warmup nesměl běžet!
+    assert warmup_called == []
+    # První pokus (BF16) použil nové `dtype` (ne `torch_dtype`), `sdpa`, `low_cpu_mem_usage` a `{"": 0}`
+    assert len(load_calls) == 2
+    assert load_calls[0]["dtype"] == "bf16"
+    assert "torch_dtype" not in load_calls[0]
+    assert load_calls[0]["attn_implementation"] == "sdpa"
+    assert load_calls[0]["low_cpu_mem_usage"] is True
+    assert load_calls[0]["device_map"] == {"": 0}
+    # Druhý pokus se automaticky přepnul na 4-bit NF4
+    assert isinstance(load_calls[1]["quantization_config"], _FakeBnBConfig)
+    assert load_calls[1]["quantization_config"].kw["load_in_4bit"] is True
+    assert load_calls[1]["quantization_config"].kw["bnb_4bit_quant_type"] == "nf4"
+    assert backend._effective_4bit is True
+    assert any("4-bit NF4" in m for m in prog_msgs)
+
+    # Další okno stejného videa musí znovupoužít již načtený 4-bit model bez dalšího reloadu
+    backend.describe_window(
+        frames=frames,
+        prompt="Okno 2",
+        model_id="internlm/CapRL-Video-4B",
+        precision="Auto BF16 (RTX 5060 Ti 16GB — Doporučeno)",
+    )
+    assert len(load_calls) == 2
+
+
+def test_local_hf_backend_inference_oom_recovers_via_frame_reduction(tmp_path, monkeypatch):
+    import contextlib
+    import types
+
+    fake_cuda = types.SimpleNamespace(
+        is_available=lambda: True,
+        empty_cache=lambda: None,
+        ipc_collect=lambda: None,
+    )
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = fake_cuda
+    fake_torch.inference_mode = contextlib.nullcontext
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setattr(
+        ve,
+        "check_local_vlm_dependencies",
+        lambda: {"ready": True, "bitsandbytes_ok": False, "missing": []},
+    )
+
+    backend = ve.LocalTransformersVLMBackend(cache_dir=str(tmp_path))
+    seen_frame_counts = []
+
+    class _FakeGenModel:
+        device = "cuda:0"
+
+        def generate(self, input_ids=None, **kw):
+            if len(seen_frame_counts) == 1:
+                raise RuntimeError("CUDA out of memory during attention")
+            return [[1, 2, 3]]
+
+    class _FakeProc:
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, **kw):
+            return "<p>"
+
+        def __call__(self, text=None, videos=None, video_metadata=None, do_sample_frames=None, **kw):
+            seen_frame_counts.append(len(videos[0]))
+            return {"input_ids": [[1, 2]]}
+
+        def batch_decode(self, seqs, **kw):
+            return ["[00:00 - 00:12] Úspěšný fallback s menším počtem snímků."]
+
+    backend._model = _FakeGenModel()
+    backend._processor = _FakeProc()
+    backend._loaded_key = "internlm/CapRL-Video-4B::4-bit NF4"
+    backend._effective_4bit = True
+
+    frames_12 = [(float(i), Image.new("RGB", (32, 32))) for i in range(12)]
+    reply, _ = backend.describe_window(
+        frames=frames_12,
+        prompt="Popiš",
+        model_id="internlm/CapRL-Video-4B",
+        precision="4-bit NF4",
+        window_duration_sec=12.0,
+    )
+    assert "Úspěšný fallback" in reply
+    assert seen_frame_counts == [12, 6]
+
+
