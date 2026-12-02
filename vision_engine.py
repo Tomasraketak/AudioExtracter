@@ -789,6 +789,7 @@ class OpenAIVisionServerBackend:
         self.base_url = (base_url or detect_bionic_server_url()).rstrip("/")
         self.api_key = api_key
         self.last_models: List[str] = []
+        self.last_loop_stopped = False
 
     def check_connection(self) -> Tuple[bool, str, List[str]]:
         if requests is None:
@@ -849,7 +850,10 @@ class OpenAIVisionServerBackend:
         temperature: float = 0.2,
         max_tokens: int = 1600,
         timeout: int = 600,
+        window_end_sec: Optional[float] = None,
+        window_duration_sec: Optional[float] = None,
     ) -> Tuple[str, str]:
+        self.last_loop_stopped = False
         if requests is None:
             raise RuntimeError("Chybí knihovna 'requests' pro komunikaci s lokálním Vision serverem.")
 
@@ -884,6 +888,7 @@ class OpenAIVisionServerBackend:
                 "temperature": temperature,
                 "top_p": 0.9,
                 "max_tokens": max_tokens,
+                "stream": True,
                 "chat_template_kwargs": {"enable_thinking": False},
                 "reasoning_effort": "none",
             }
@@ -892,12 +897,14 @@ class OpenAIVisionServerBackend:
                 "messages": [{"role": "user", "content": content}],
                 "temperature": temperature,
                 "max_tokens": max_tokens,
+                "stream": True,
             }
 
             try:
-                resp = requests.post(url, json=payload_full, headers=headers, timeout=timeout)
+                # Streamování: odpověď čteme průběžně a při zacyklení modelu spojení ukončíme
+                resp = requests.post(url, json=payload_full, headers=headers, timeout=timeout, stream=True)
                 if resp.status_code in (400, 422):
-                    resp = requests.post(url, json=payload_std, headers=headers, timeout=timeout)
+                    resp = requests.post(url, json=payload_std, headers=headers, timeout=timeout, stream=True)
             except Exception as c_err:
                 if "timeout" in type(c_err).__name__.lower():
                     raise RuntimeError(
@@ -942,6 +949,74 @@ class OpenAIVisionServerBackend:
                 )
             raise RuntimeError(f"Lokální Vision server vrátil chybu HTTP {resp.status_code}: {err_text}")
 
+        raw_reply, loop_hit = self._read_reply(resp, window_end_sec, window_duration_sec)
+        if loop_hit:
+            raw_reply = collapse_generation_repetitions(raw_reply)
+        self.last_loop_stopped = loop_hit
+        return BionicStudioClient.clean_llm_reply(raw_reply), chosen_model
+
+    def _read_reply(
+        self,
+        resp: Any,
+        window_end_sec: Optional[float] = None,
+        window_duration_sec: Optional[float] = None,
+    ) -> Tuple[str, bool]:
+        """Přečte odpověď serveru: SSE stream (s hlídáním smyček) nebo klasický JSON."""
+        headers = getattr(resp, "headers", None) or {}
+        ctype = str(headers.get("Content-Type") or headers.get("content-type") or "").lower()
+
+        if "event-stream" in ctype and hasattr(resp, "iter_lines"):
+            parts: List[str] = []
+            total_len = 0
+            last_check = 0
+            loop_hit = False
+            try:
+                for raw_line in resp.iter_lines(decode_unicode=False):
+                    if not raw_line:
+                        continue
+                    line = raw_line.decode("utf-8", "replace") if isinstance(raw_line, bytes) else str(raw_line)
+                    line = line.strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        obj = json.loads(data_str)
+                    except ValueError:
+                        continue
+                    if isinstance(obj, dict) and obj.get("error"):
+                        raise RuntimeError(f"Lokální Vision server vrátil chybu: {obj.get('error')}")
+                    choices = obj.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or choices[0].get("message") or {}
+                    piece = delta.get("content") or ""
+                    if isinstance(piece, list):
+                        piece = "".join(p.get("text", "") for p in piece if isinstance(p, dict))
+                    if not piece:
+                        continue
+                    parts.append(piece)
+                    total_len += len(piece)
+                    if total_len - last_check >= 160:
+                        last_check = total_len
+                        if detect_generation_loop(
+                            "".join(parts),
+                            window_end_sec=window_end_sec,
+                            window_duration_sec=window_duration_sec,
+                        ):
+                            loop_hit = True
+                            break
+            finally:
+                try:
+                    resp.close()  # ukončí generování na serveru (LM Studio / llama.cpp zastaví úlohu)
+                except Exception:
+                    pass
+            text = "".join(parts)
+            if not text.strip():
+                raise RuntimeError("Lokální Vision server vrátil prázdnou odpověď.")
+            return text, loop_hit
+
         try:
             data = resp.json()
         except ValueError as json_err:
@@ -954,7 +1029,7 @@ class OpenAIVisionServerBackend:
             raw_reply = "".join(
                 part.get("text", "") for part in raw_reply if isinstance(part, dict)
             )
-        return BionicStudioClient.clean_llm_reply(raw_reply), chosen_model
+        return raw_reply, False
 
 
 def _parse_version_tuple(version_str: str) -> Tuple[int, ...]:
@@ -1023,6 +1098,189 @@ def _disable_transformers_allocator_warmup():
                 pass
 
 
+# ------------------------------------------------------------------------------
+# Detekce „zacyklení“ generování (degenerate repetition loops)
+# ------------------------------------------------------------------------------
+# Qwen3-VL / CapRL při (téměř) greedy dekódování občas skončí ve smyčce a donekonečna opakuje
+# stejnou nebo skoro stejnou větu („V horní části je vidět … V pravé části je vidět …“) až do
+# limitu `max_new_tokens`. Užitečný popis přitom skončil po pár stovkách tokenů — zbytek je čistě
+# promrhaný čas (na CPU i desítky minut na jedno okno). Detektor smyčku pozná a generování ukončí.
+
+_ANY_TS_RE = re.compile(
+    rf"\[?\s*({_TS_TOKEN})(?:\s*(?:-|–|—|->|-->|to)\s*({_TS_TOKEN}))?\s*\]?",
+    flags=re.IGNORECASE,
+)
+_FIELD_PREFIX_RE = re.compile(
+    r"^(?:záběr|zaber|shot|kamera|camera|objekty|objects|items|předměty|ocr|text|nápisy)\s*:",
+    flags=re.IGNORECASE,
+)
+
+
+def _normalize_loop_sentence(sentence: str) -> str:
+    txt = _ANY_TS_RE.sub(" ", sentence or "")
+    txt = re.sub(r"[*_`#>•]+", " ", txt)
+    txt = re.sub(r"^[\s:\-–—]+", "", txt)
+    return re.sub(r"\s+", " ", txt).strip().lower()
+
+
+def _split_loop_sentences(text: str) -> List[str]:
+    parts = re.split(r"(?<=[.!?…])\s+|\n+|\s*\|\s*", text or "")
+    out: List[str] = []
+    for p in parts:
+        norm = _normalize_loop_sentence(p)
+        if len(norm) >= 18 and not _FIELD_PREFIX_RE.match(norm):
+            out.append(norm)
+    return out
+
+
+def _near_duplicate(a: str, b: str, threshold: float = 0.84) -> bool:
+    if a == b:
+        return True
+    if abs(len(a) - len(b)) > max(len(a), len(b)) * 0.35:
+        return False
+    import difflib
+    return difflib.SequenceMatcher(None, a, b, autojunk=False).ratio() >= threshold
+
+
+def _has_token_cycle(token_ids: List[int], min_period: int = 6, max_period: int = 160, repeats: int = 3) -> bool:
+    """Přesný cyklus na konci výstupu: posledních `p` tokenů se `repeats`× za sebou zopakovalo."""
+    n = len(token_ids)
+    for p in range(min_period, min(max_period, n // repeats) + 1):
+        tail = token_ids[n - p:]
+        if all(token_ids[n - (k + 1) * p: n - k * p] == tail for k in range(1, repeats)):
+            return True
+    return False
+
+
+def detect_generation_loop(
+    text: str,
+    window_end_sec: Optional[float] = None,
+    window_duration_sec: Optional[float] = None,
+) -> bool:
+    """
+    Vrátí True, pokud se rozpracovaný výstup VLM zacyklil. Bezpečná pravidla (legitimní log je nespustí):
+    1. V rámci JEDNÉ události (text za posledním timestampem) se ≥3× opakuje (skoro) stejná věta.
+    2. Poslední ≥4 události mají (skoro) stejný popis A jejich časy přestaly postupovat.
+    3. Model vypisuje časy daleko za koncem analyzovaného úseku (≥2 události) = halucinované pokračování.
+    Řádky s poli `Záběr:` / `Objekty:` / `OCR:` se nepočítají (opakují se legitimně).
+    """
+    if not text:
+        return False
+
+    matches = list(_ANY_TS_RE.finditer(text))
+    events: List[Tuple[Optional[float], str]] = []
+    if matches:
+        for idx, m in enumerate(matches):
+            body_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+            events.append((parse_time_input(m.group(1)), text[m.end():body_end]))
+        last_body = events[-1][1]
+    else:
+        last_body = text
+
+    # Pravidlo 1: opakování uvnitř jedné události / odstavce bez timestampů
+    sentences = [x for x in _split_loop_sentences(last_body) if len(x) >= 30]
+    for i, sent in enumerate(sentences):
+        similar = 1 + sum(1 for other in sentences[i + 1:] if _near_duplicate(sent, other))
+        if similar >= 3:
+            return True
+
+    if len(events) >= 4:
+        # Pravidlo 2: stejné události bez posunu času
+        tail = events[-4:]
+        firsts = [(_split_loop_sentences(body) or [""])[0] for _, body in tail]
+        starts = [st for st, _ in tail]
+        if all(firsts) and all(_near_duplicate(firsts[0], f) for f in firsts[1:]):
+            if None in starts or not all(b > a for a, b in zip(starts, starts[1:])):
+                return True
+
+    # Pravidlo 3: časy daleko za koncem úseku
+    if window_end_sec and window_end_sec > 0 and events:
+        margin = max(8.0, 0.3 * float(window_duration_sec or window_end_sec))
+        overrun = sum(1 for st, _ in events if st is not None and st > float(window_end_sec) + margin)
+        if overrun >= 2:
+            return True
+
+    return False
+
+
+def collapse_generation_repetitions(text: str) -> str:
+    """
+    Vyčistí výstup po zastavení smyčky: v rámci jedné události odstraní věty, které už zazněly
+    (skoro) stejně, a vypustí řádky, ze kterých zbyl jen timestamp.
+    """
+    if not text:
+        return text
+    out_lines: List[str] = []
+    seen_in_event: List[str] = []
+    for line in text.splitlines():
+        if not line.strip():
+            out_lines.append(line)
+            continue
+        pieces = re.split(r"(?<=[.!?…])\s+", line)
+        kept: List[str] = []
+        for piece in pieces:
+            if _ANY_TS_RE.search(piece):
+                seen_in_event = []  # nová událost
+            norm = _normalize_loop_sentence(piece.split("|")[0])
+            if len(norm) >= 18 and not _FIELD_PREFIX_RE.match(norm):
+                if any(_near_duplicate(norm, prev) for prev in seen_in_event):
+                    continue
+                seen_in_event.append(norm)
+            kept.append(piece)
+        new_line = " ".join(kept).rstrip()
+        stripped = _ANY_TS_RE.sub("", new_line).strip(" -–—:*|")
+        if stripped:
+            out_lines.append(new_line)
+    return "\n".join(out_lines).strip()
+
+
+def auto_max_new_tokens(window_duration_sec: float) -> int:
+    """
+    Strop počtu generovaných tokenů podle délky úseku (~40 tokenů na sekundu videa + rezerva).
+    Hustý střihový log potřebuje řádově 15–30 tokenů/s; strop slouží jen jako pojistka proti
+    smyčkám, takže krátké klipy už nečekají na 1600 tokenů „vaty“.
+    """
+    dur = max(1.0, float(window_duration_sec or 0.0))
+    return int(min(2048, max(640, 320 + 40 * dur)))
+
+
+def _make_loop_stopping_criteria(
+    tokenizer: Any,
+    prompt_len: int,
+    window_end_sec: Optional[float] = None,
+    window_duration_sec: Optional[float] = None,
+    check_every: int = 16,
+):
+    """Vytvoří `transformers.StoppingCriteria`, která průběžně hlídá zacyklení generování."""
+    import torch
+    from transformers import StoppingCriteria
+
+    class _LoopStopper(StoppingCriteria):
+        def __init__(self):
+            self.triggered = False
+            self._last_checked = prompt_len
+
+        def __call__(self, input_ids, scores=None, **kwargs):
+            done = False
+            cur_len = int(input_ids.shape[1])
+            if cur_len - self._last_checked >= check_every:
+                self._last_checked = cur_len
+                gen_ids = input_ids[0, prompt_len:].tolist()
+                try:
+                    if _has_token_cycle(gen_ids) or detect_generation_loop(
+                        tokenizer.decode(gen_ids, skip_special_tokens=True),
+                        window_end_sec=window_end_sec,
+                        window_duration_sec=window_duration_sec,
+                    ):
+                        self.triggered = True
+                        done = True
+                except Exception:
+                    done = False
+            return torch.full((input_ids.shape[0],), done, dtype=torch.bool, device=input_ids.device)
+
+    return _LoopStopper()
+
+
 class LocalTransformersVLMBackend:
     """
     Přímý lokální HuggingFace / PyTorch CUDA backend pro:
@@ -1043,6 +1301,12 @@ class LocalTransformersVLMBackend:
         self._processor = None
         self._loaded_key: Optional[str] = None
         self._effective_4bit: bool = False
+        # Zámek: model se může načítat na pozadí (souběžně s detekcí střihů) a zároveň ho chce okno analýzy
+        self._load_lock = threading.RLock()
+        self.device_label: str = ""
+        self.load_seconds: float = 0.0
+        self.last_gen_stats: Dict[str, Any] = {}
+        self.notices: List[str] = []
 
     def is_loaded(self) -> bool:
         return self._model is not None
@@ -1085,6 +1349,86 @@ class LocalTransformersVLMBackend:
             f"Nedostatek GPU VRAM pro lokální model '{model_id}'{vram_note}.\n\n"
             f"👉 Doporučení:\n" + "\n".join(tips) + f"\n\nTechnický detail: {exc}"
         )
+
+    def _find_cached_weights_gb(self, model_id: str) -> Optional[float]:
+        """Velikost vah modelu (GB) z lokální složky nebo z HF cache; None pokud model ještě není stažený."""
+        candidates: List[str] = []
+        if os.path.isdir(model_id):
+            candidates.append(model_id)
+        else:
+            repo_dir = os.path.join(self.cache_dir, "models--" + model_id.replace("/", "--"), "snapshots")
+            if os.path.isdir(repo_dir):
+                candidates.extend(os.path.join(repo_dir, d) for d in os.listdir(repo_dir))
+        for cand in candidates:
+            total = 0
+            try:
+                for fn in os.listdir(cand):
+                    if fn.endswith((".safetensors", ".bin")):
+                        total += os.path.getsize(os.path.join(cand, fn))
+            except Exception:
+                continue
+            if total > 0:
+                return total / 1e9
+        return None
+
+    def _estimate_weights_gb(self, model_id: str) -> Optional[float]:
+        cached = self._find_cached_weights_gb(model_id)
+        if cached:
+            return cached
+        low = model_id.lower()
+        for tag, gb in (("8b", 17.5), ("4b", 8.9), ("2b", 4.3)):
+            if f"-{tag}" in low or f"_{tag}" in low or low.endswith(tag):
+                return gb
+        return None
+
+    def _start_download_watcher(
+        self,
+        model_id: str,
+        progress_callback: Optional[Callable[[float, str], None]],
+    ) -> Optional[threading.Event]:
+        """
+        Při prvním spuštění se model stahuje (CapRL-Video-4B ~9 GB) a GUI dřív jen „viselo“.
+        Watcher každé 2 s sečte velikost stahovaných souborů v HF cache a hlásí průběh stahování.
+        """
+        if not progress_callback or os.path.isdir(model_id) or self._find_cached_weights_gb(model_id):
+            return None
+        repo_dir = os.path.join(self.cache_dir, "models--" + model_id.replace("/", "--"))
+        stop_evt = threading.Event()
+        est_total = self._estimate_weights_gb(model_id)
+
+        def _dir_size_gb() -> float:
+            total = 0
+            for root, _dirs, files in os.walk(repo_dir):
+                for fn in files:
+                    fp = os.path.join(root, fn)
+                    try:
+                        if not os.path.islink(fp):
+                            total += os.path.getsize(fp)
+                    except Exception:
+                        pass
+            return total / 1e9
+
+        def _watch():
+            t_start = time.time()
+            last_gb, last_t = 0.0, t_start
+            while not stop_evt.wait(2.0):
+                cur_gb = _dir_size_gb()
+                now = time.time()
+                speed = max(0.0, (cur_gb - last_gb) / max(0.1, now - last_t)) * 1000.0
+                last_gb, last_t = cur_gb, now
+                total_txt = f" / ~{est_total:.1f} GB" if est_total else " GB"
+                frac = 0.05 + (0.07 * min(1.0, cur_gb / est_total) if est_total else 0.0)
+                try:
+                    progress_callback(
+                        frac,
+                        f"⬇️ Stahuji model {model_id} (jen při 1. spuštění): {cur_gb:.1f}{total_txt} "
+                        f"• {speed:.0f} MB/s • {int(now - t_start)} s",
+                    )
+                except Exception:
+                    pass
+
+        threading.Thread(target=_watch, daemon=True).start()
+        return stop_evt
 
     def _load_model_once(
         self,
@@ -1161,6 +1505,46 @@ class LocalTransformersVLMBackend:
         progress_callback: Optional[Callable[[float, str], None]] = None,
         force_4bit: bool = False,
     ):
+        with self._load_lock:
+            t0 = time.time()
+            was_loaded_key = self._loaded_key if self._model is not None else None
+            self._load_model_locked(
+                model_id=model_id,
+                precision=precision,
+                progress_callback=progress_callback,
+                force_4bit=force_4bit,
+            )
+            if self._loaded_key != was_loaded_key or force_4bit:
+                self.load_seconds = round(time.time() - t0, 1)
+
+    def preload_async(
+        self,
+        model_id: str,
+        precision: str = "auto",
+        progress_callback: Optional[Callable[[float, str], None]] = None,
+    ) -> threading.Thread:
+        """
+        Načte model na pozadí, zatímco FFmpeg detekuje střihy a extrahuje snímky (úspora 20–90 s).
+        Chyby se zde potichu ignorují — první okno analýzy volá `_load_model` znovu (pod zámkem)
+        a případnou chybu pak ohlásí standardní cestou.
+        """
+        def _bg():
+            try:
+                self._load_model(model_id=model_id, precision=precision, progress_callback=progress_callback)
+            except Exception:
+                pass
+
+        th = threading.Thread(target=_bg, daemon=True)
+        th.start()
+        return th
+
+    def _load_model_locked(
+        self,
+        model_id: str,
+        precision: str = "auto",
+        progress_callback: Optional[Callable[[float, str], None]] = None,
+        force_4bit: bool = False,
+    ):
         deps = check_local_vlm_dependencies()
         if not deps["ready"]:
             raise RuntimeError(
@@ -1203,7 +1587,51 @@ class LocalTransformersVLMBackend:
             else:
                 dtype = torch.float16
         else:
+            # CPU: BF16 je na CPU s AVX-512 BF16 / AMX (např. Ryzen 7000/9000, Intel Xeon) ~2× rychlejší
+            # než FP32 a potřebuje polovinu RAM (4B model: ~9 GB místo ~17 GB -> žádný swap).
+            # Model je trénovaný v BF16, takže kvalita výstupu je stejná.
             dtype = torch.float32
+            try:
+                cpu_mod = getattr(torch, "cpu", None)
+                if cpu_mod is not None and (
+                    getattr(cpu_mod, "_is_avx512_bf16_supported", lambda: False)()
+                    or getattr(cpu_mod, "_is_amx_tile_supported", lambda: False)()
+                ):
+                    dtype = torch.bfloat16
+            except Exception:
+                dtype = torch.float32
+
+        # Hlídání volné VRAM: na Windows ovladač NVIDIA při nedostatku VRAM NEHODÍ chybu, ale potichu
+        # přetéká do sdílené systémové RAM přes PCIe („Sysmem Fallback“) -> generování je 20–100× pomalejší.
+        # Když se BF16 model + rezerva pro video nevejde do volné VRAM, použijeme 4-bit NF4 (~4,5 GB).
+        self.notices = []
+        if use_cuda and not want_4bit:
+            try:
+                free_b, total_b = torch.cuda.mem_get_info(0)
+                free_gb = free_b / 1e9
+                weights_gb = self._estimate_weights_gb(model_id)
+                if weights_gb:
+                    need_gb = weights_gb + 2.5
+                    if free_gb < need_gb:
+                        if deps.get("bitsandbytes_ok"):
+                            want_4bit = True
+                            note = (
+                                f"⚠️ Volná VRAM je jen {free_gb:.1f} GB (model v BF16 potřebuje ~{need_gb:.1f} GB) — "
+                                "zbytek drží jiné aplikace (např. model načtený v Bionic/LM Studiu, DaVinci, prohlížeč). "
+                                "Aby Windows nepřetékal do sdílené RAM (desítky× pomalejší), načítám model ve 4-bit NF4. "
+                                "Pro plnou BF16 kvalitu uvolněte VRAM a spusťte analýzu znovu."
+                            )
+                        else:
+                            note = (
+                                f"⚠️ Volná VRAM je jen {free_gb:.1f} GB (model v BF16 potřebuje ~{need_gb:.1f} GB). "
+                                "Windows bude přetékat do sdílené RAM a analýza bude výrazně pomalejší. "
+                                "Uvolněte VRAM (zavřete model v Bionic/LM Studiu) nebo nainstalujte bitsandbytes pro 4-bit."
+                            )
+                        self.notices.append(note)
+                        if progress_callback:
+                            progress_callback(0.05, note)
+            except Exception:
+                pass
 
         if use_cuda and want_4bit and not deps["bitsandbytes_ok"]:
             raise RuntimeError(
@@ -1223,12 +1651,68 @@ class LocalTransformersVLMBackend:
             gc.collect()
             torch.cuda.empty_cache()
 
-        self._processor = AutoProcessor.from_pretrained(
-            model_id,
-            cache_dir=self.cache_dir,
-            trust_remote_code=True,
-        )
+        dl_watch = self._start_download_watcher(model_id, progress_callback)
+        try:
+            self._processor = AutoProcessor.from_pretrained(
+                model_id,
+                cache_dir=self.cache_dir,
+                trust_remote_code=True,
+            )
+            self._load_with_fallbacks(
+                model_cls=model_cls,
+                transformers=transformers,
+                torch=torch,
+                AutoProcessor=AutoProcessor,
+                model_id=model_id,
+                use_cuda=use_cuda,
+                want_4bit=want_4bit,
+                dtype=dtype,
+                deps=deps,
+                progress_callback=progress_callback,
+            )
+        finally:
+            if dl_watch is not None:
+                dl_watch.set()
 
+        self._model.eval()
+        self._loaded_key = load_key
+
+        if use_cuda:
+            gpu_name = ""
+            try:
+                gpu_name = torch.cuda.get_device_name(0)
+            except Exception:
+                pass
+            prec_tag = "4-bit NF4" if self._effective_4bit else ("BF16" if dtype == torch.bfloat16 else "FP16")
+            self.device_label = f"GPU {gpu_name} • {prec_tag}".replace("GPU  •", "GPU •")
+            try:
+                free_after = torch.cuda.mem_get_info(0)[0] / 1e9
+                if free_after < 0.8:
+                    note = (
+                        f"⚠️ Po načtení modelu zbývá jen {free_after:.1f} GB volné VRAM — při zpracování videa může "
+                        "Windows přetékat do sdílené RAM a analýza se výrazně zpomalí. Zvažte 4-bit NF4 nebo uvolnění VRAM."
+                    )
+                    self.notices.append(note)
+                    if progress_callback:
+                        progress_callback(0.12, note)
+            except Exception:
+                pass
+        else:
+            self.device_label = f"CPU • {'BF16' if dtype == torch.bfloat16 else 'FP32'}"
+
+    def _load_with_fallbacks(
+        self,
+        model_cls: Any,
+        transformers: Any,
+        torch: Any,
+        AutoProcessor: Any,
+        model_id: str,
+        use_cuda: bool,
+        want_4bit: bool,
+        dtype: Any,
+        deps: Dict[str, Any],
+        progress_callback: Optional[Callable[[float, str], None]],
+    ):
         try:
             self._model = self._load_model_once(
                 model_cls=model_cls,
@@ -1275,9 +1759,6 @@ class LocalTransformersVLMBackend:
             else:
                 self.unload()
                 raise
-
-        self._model.eval()
-        self._loaded_key = load_key
 
     def _prepare_inputs(
         self,
@@ -1372,6 +1853,7 @@ class LocalTransformersVLMBackend:
         window_duration_sec: float,
         temperature: float,
         max_new_tokens: int,
+        window_end_sec: Optional[float] = None,
     ) -> str:
         inputs = self._prepare_inputs(
             frames=frames,
@@ -1400,10 +1882,31 @@ class LocalTransformersVLMBackend:
         else:
             gen_kwargs["do_sample"] = False
 
+        # Hlídač zacyklení: ukončí generování, jakmile model začne opakovat stejné věty dokola
+        loop_stopper = None
+        try:
+            tokenizer = getattr(self._processor, "tokenizer", None)
+            in_ids_t = inputs["input_ids"]
+            prompt_len = int(in_ids_t.shape[1]) if hasattr(in_ids_t, "shape") else len(in_ids_t[0])
+            if tokenizer is not None:
+                loop_stopper = _make_loop_stopping_criteria(
+                    tokenizer,
+                    prompt_len,
+                    window_end_sec=window_end_sec,
+                    window_duration_sec=window_duration_sec,
+                )
+                from transformers import StoppingCriteriaList
+                gen_kwargs["stopping_criteria"] = StoppingCriteriaList([loop_stopper])
+        except Exception:
+            loop_stopper = None
+            gen_kwargs.pop("stopping_criteria", None)
+
         generated_ids = None
         try:
+            t_gen = time.time()
             with torch_mod.inference_mode():
                 generated_ids = self._model.generate(**inputs, **gen_kwargs)
+            gen_sec = time.time() - t_gen
 
             in_ids = inputs["input_ids"]
             trimmed = [out_ids[len(inp):] for inp, out_ids in zip(in_ids, generated_ids)]
@@ -1412,7 +1915,25 @@ class LocalTransformersVLMBackend:
                 skip_special_tokens=True,
                 clean_up_tokenization_spaces=False,
             )
-            return decoded[0] if decoded else ""
+            text = decoded[0] if decoded else ""
+            loop_hit = bool(loop_stopper is not None and getattr(loop_stopper, "triggered", False))
+            if loop_hit:
+                text = collapse_generation_repetitions(text)
+            try:
+                n_new = len(trimmed[0]) if trimmed else 0
+                n_in = len(in_ids[0])
+            except Exception:
+                n_new, n_in = 0, 0
+            self.last_gen_stats = {
+                "input_tokens": int(n_in),
+                "new_tokens": int(n_new),
+                "max_new_tokens": int(max_new_tokens),
+                "gen_sec": round(gen_sec, 2),
+                "tokens_per_sec": round(n_new / gen_sec, 2) if gen_sec > 0 else 0.0,
+                "loop_stopped": loop_hit,
+                "frames": len(frames),
+            }
+            return text
         finally:
             del inputs
             if generated_ids is not None:
@@ -1431,6 +1952,7 @@ class LocalTransformersVLMBackend:
         temperature: float = 0.2,
         max_new_tokens: int = 1600,
         progress_callback: Optional[Callable[[float, str], None]] = None,
+        window_end_sec: Optional[float] = None,
     ) -> Tuple[str, str]:
         self._load_model(model_id=model_id, precision=precision, progress_callback=progress_callback)
 
@@ -1445,6 +1967,7 @@ class LocalTransformersVLMBackend:
                 window_duration_sec=window_duration_sec,
                 temperature=temperature,
                 max_new_tokens=max_new_tokens,
+                window_end_sec=window_end_sec,
             )
         except Exception as infer_err:
             if not _is_cuda_oom_error(infer_err):
@@ -1481,6 +2004,7 @@ class LocalTransformersVLMBackend:
                         window_duration_sec=window_duration_sec,
                         temperature=temperature,
                         max_new_tokens=max_new_tokens,
+                        window_end_sec=window_end_sec,
                     )
                     recovered = True
                 except Exception as q4_err:
@@ -1508,6 +2032,7 @@ class LocalTransformersVLMBackend:
                         window_duration_sec=window_duration_sec,
                         temperature=temperature,
                         max_new_tokens=max_new_tokens,
+                        window_end_sec=window_end_sec,
                     )
                     recovered = True
                 except Exception as sub_err:
@@ -1834,6 +2359,14 @@ class VideoVisualAnalyzer:
         if duration_sec <= 0:
             duration_sec = 10.0
 
+        use_hf = backend_type != BACKEND_OPENAI_SERVER
+        hf_model_id = resolve_vision_model_id(model_id)
+        will_transcribe = bool(include_audio_transcript and info.get("has_audio") and transcriber is not None)
+        # Načítání modelu (desítky sekund) poběží souběžně s FFmpeg detekcí střihů a extrakcí snímků.
+        # S Whisperem počkáme, než doběhne přepis, aby se oba modely netloukly o VRAM.
+        if use_hf and not will_transcribe:
+            self.hf_backend.preload_async(hf_model_id, precision=precision, progress_callback=progress_callback)
+
         scene_cuts: List[float] = []
         if detect_cuts:
             if progress_callback:
@@ -1873,6 +2406,16 @@ class VideoVisualAnalyzer:
                     raise
                 audio_segments = [{"start": 0.0, "end": 0.0, "text": f"[Chyba audio přepisu: {audio_err}]"}]
 
+            if use_hf:
+                # Uvolnit Whisper z VRAM, ať se Vision model vejde celý do GPU (jinak přetékání do sdílené RAM)
+                unload_fn = getattr(transcriber, "unload", None)
+                if callable(unload_fn):
+                    try:
+                        unload_fn()
+                    except Exception:
+                        pass
+                self.hf_backend.preload_async(hf_model_id, precision=precision, progress_callback=progress_callback)
+
         if backend_type == BACKEND_OPENAI_SERVER:
             if api_base_url and api_base_url.rstrip("/") != self.api_backend.base_url:
                 self.api_backend.base_url = api_base_url.rstrip("/")
@@ -1890,6 +2433,7 @@ class VideoVisualAnalyzer:
             used_model_name = "Auto (lokální Vision server)"
         prev_context = ""
         window_errors: List[str] = []
+        window_stats: List[Dict[str, Any]] = []
 
         num_win = len(windows)
         for w_idx, (w_start, w_end) in enumerate(windows):
@@ -1939,21 +2483,47 @@ class VideoVisualAnalyzer:
                     f"[{format_tc_mmss(w_start)} - {format_tc_mmss(w_end)}] ({w_idx + 1}/{num_win})...",
                 )
 
+            win_dur = max(0.5, w_end - w_start)
+            max_new = auto_max_new_tokens(win_dur)
+            t_win = time.time()
             if backend_type == BACKEND_OPENAI_SERVER:
                 raw_reply, used_model_name = self.api_backend.describe_window(
                     frames=frames,
                     prompt=prompt,
                     model_id=model_id,
+                    max_tokens=max_new,
+                    window_end_sec=w_end,
+                    window_duration_sec=win_dur,
                 )
+                win_stat: Dict[str, Any] = {
+                    "frames": len(frames),
+                    "loop_stopped": bool(getattr(self.api_backend, "last_loop_stopped", False)),
+                }
             else:
+                self.hf_backend.last_gen_stats = {}
                 raw_reply, used_model_name = self.hf_backend.describe_window(
                     frames=frames,
                     prompt=prompt,
-                    model_id=used_model_name,
+                    model_id=hf_model_id,
                     precision=precision,
                     sample_fps=eff_fps,
-                    window_duration_sec=max(0.5, w_end - w_start),
+                    window_duration_sec=win_dur,
+                    max_new_tokens=max_new,
                     progress_callback=progress_callback,
+                    window_end_sec=w_end,
+                )
+                win_stat = dict(self.hf_backend.last_gen_stats or {})
+            win_stat["window_sec"] = round(time.time() - t_win, 2)
+            window_stats.append(win_stat)
+
+            if progress_callback:
+                speed_txt = ""
+                if win_stat.get("new_tokens"):
+                    speed_txt = f", {win_stat['new_tokens']} tokenů, {win_stat.get('tokens_per_sec', 0)} tok/s"
+                loop_txt = " • zastavena smyčka opakování" if win_stat.get("loop_stopped") else ""
+                progress_callback(
+                    min(0.97, base_frac + 0.80 / max(1, num_win)),
+                    f"✅ Okno {w_idx + 1}/{num_win} hotovo za {win_stat['window_sec']:.0f} s{speed_txt}{loop_txt}",
                 )
 
             parsed_events = parse_timestamped_visual_events(
@@ -2007,6 +2577,29 @@ class VideoVisualAnalyzer:
         }
         if window_errors:
             result["window_errors"] = window_errors
+
+        # Výkonnostní diagnostika (pro rychlé odhalení CPU režimu / přetékání VRAM)
+        perf: Dict[str, Any] = {"windows": window_stats}
+        perf_warnings: List[str] = []
+        if use_hf:
+            perf["device"] = self.hf_backend.device_label
+            perf["model_load_sec"] = self.hf_backend.load_seconds
+            perf_warnings.extend(self.hf_backend.notices)
+            tps = [w["tokens_per_sec"] for w in window_stats if w.get("tokens_per_sec")]
+            if self.hf_backend.device_label.startswith("CPU"):
+                perf_warnings.append(
+                    "🐢 Vision model běžel na CPU (PyTorch nevidí NVIDIA GPU). Na RTX GPU je analýza 20–50× rychlejší — "
+                    "spusťte 'setup_vision_ai.bat' (nainstaluje PyTorch s CUDA 12.8) nebo použijte Lokální API Server."
+                )
+            elif tps and (sum(tps) / len(tps)) < 8.0:
+                perf_warnings.append(
+                    f"🐢 GPU generovalo jen ~{sum(tps) / len(tps):.1f} tokenů/s (běžně 25–60 tok/s). Nejčastější příčina: "
+                    "plná VRAM a přetékání do sdílené RAM (zavřete model v Bionic/LM Studiu, DaVinci apod.) "
+                    "nebo zvolte přesnost '4-bit NF4'."
+                )
+        result["perf"] = perf
+        if perf_warnings:
+            result["perf_warnings"] = perf_warnings
 
         if progress_callback:
             progress_callback(

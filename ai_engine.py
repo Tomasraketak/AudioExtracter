@@ -217,6 +217,18 @@ class WhisperTranscriber:
         self._loaded_model = None
         self._loaded_model_key = None
 
+    def unload(self):
+        """Uvolní Whisper model z GPU VRAM (např. před spuštěním Vision modelu na stejné GPU)."""
+        if self._loaded_model is None:
+            return
+        self._loaded_model = None
+        self._loaded_model_key = None
+        try:
+            import gc
+            gc.collect()
+        except Exception:
+            pass
+
     def get_local_bionic_model_path(self) -> Optional[str]:
         return find_local_bionic_whisper_gguf()
 

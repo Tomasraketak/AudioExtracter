@@ -28,6 +28,24 @@ if errorlevel 1 (
 )
 
 echo.
+echo [1b] Overuji, ze PyTorch vidi NVIDIA GPU (CUDA)...
+".\.venv\Scripts\python.exe" -c "import sys, torch; sys.exit(0 if torch.cuda.is_available() else 3)"
+if errorlevel 3 (
+    echo [UPOZORNENI] Nainstalovany PyTorch NEVIDI GPU - nejspis CPU verze. Preinstalovavam CUDA 12.8 verzi...
+    ".\.venv\Scripts\pip.exe" install --force-reinstall --no-deps torch torchvision --index-url https://download.pytorch.org/whl/cu128
+    ".\.venv\Scripts\python.exe" -c "import sys, torch; sys.exit(0 if torch.cuda.is_available() else 3)"
+    if errorlevel 3 (
+        echo.
+        echo ****************************************************************************
+        echo  [VAROVANI] PyTorch stale nevidi NVIDIA GPU! Vision AI pobezi na CPU = VELMI POMALU.
+        echo  Aktualizujte ovladac NVIDIA (pro RTX 50xx verze 570 nebo novejsi) a spustte
+        echo  tento skript znovu, nebo pouzijte v aplikaci 'Lokalni API Server' (Bionic/LM Studio).
+        echo ****************************************************************************
+        echo.
+    )
+)
+
+echo.
 echo [2/3] Instaluji Transformers (>=4.57.0), Accelerate, Safetensors a Qwen-VL-Utils...
 ".\.venv\Scripts\pip.exe" install --upgrade "transformers>=4.57.0" accelerate safetensors huggingface_hub qwen-vl-utils
 

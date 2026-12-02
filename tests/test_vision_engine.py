@@ -214,7 +214,7 @@ def test_openai_vision_server_backend_payload_and_400_fallback(monkeypatch):
             return _Resp(200, {"data": [{"id": "whisper-large-v3-turbo"}, {"id": "qwen3-vl-4b-instruct"}]})
 
         @staticmethod
-        def post(url, json=None, headers=None, timeout=300):
+        def post(url, json=None, headers=None, timeout=300, **kw):
             posted.append(json)
             if "chat_template_kwargs" in (json or {}):
                 return _Resp(400, text="unsupported field")
@@ -310,7 +310,7 @@ def test_analyze_batch_with_resume_skip_existing_and_master_index(tmp_path, monk
     monkeypatch.setattr(
         analyzer.api_backend,
         "describe_window",
-        lambda frames, prompt, model_id=None: ("[00:00 - 00:05] Nový klip 2 začátek.\n[00:05 - 00:10] Nový klip 2 konec.", "qwen3-vl-4b"),
+        lambda frames, prompt, model_id=None, **kw: ("[00:00 - 00:05] Nový klip 2 začátek.\n[00:05 - 00:10] Nový klip 2 konec.", "qwen3-vl-4b"),
     )
 
     done_flags = []
@@ -654,7 +654,7 @@ def test_openai_backend_context_overflow_retries_with_fewer_frames_and_ignores_h
             return _Resp(200, {"data": [{"id": "gemma-4-12b-qat"}, {"id": "qwen3-vl-8b-instruct"}]})
 
         @staticmethod
-        def post(url, json=None, headers=None, timeout=300):
+        def post(url, json=None, headers=None, timeout=300, **kw):
             n_imgs = sum(1 for c in json["messages"][0]["content"] if c.get("type") == "image_url")
             posted.append((json["model"], n_imgs))
             if n_imgs > 6:
@@ -689,7 +689,7 @@ def test_openai_backend_reports_non_vision_model_clearly(monkeypatch):
             return _Resp(200, {"data": [{"id": "llama-3.1-8b"}]})
 
         @staticmethod
-        def post(url, json=None, headers=None, timeout=300):
+        def post(url, json=None, headers=None, timeout=300, **kw):
             return _Resp(400, text="Model does not support image input")
 
     monkeypatch.setattr(ve, "requests", _FakeReq)
@@ -717,7 +717,7 @@ def test_analyze_video_survives_single_broken_window(tmp_path, monkeypatch):
     monkeypatch.setattr(
         analyzer.api_backend,
         "describe_window",
-        lambda frames, prompt, model_id=None: ("[00:00 - 00:05] Něco se děje.", "qwen3-vl"),
+        lambda frames, prompt, model_id=None, **kw: ("[00:00 - 00:05] Něco se děje.", "qwen3-vl"),
     )
     res = analyzer.analyze_video(str(video), backend_type=ve.BACKEND_OPENAI_SERVER, window_sec=45.0)
     assert res["events"]
@@ -749,3 +749,151 @@ def test_check_local_vlm_dependencies_is_cached_and_thread_safe(monkeypatch):
     assert calls["n"] == 1
     ve.check_local_vlm_dependencies(force_refresh=True)
     assert calls["n"] == 2
+
+
+def test_detect_generation_loop_catches_real_qwen3vl_loops_but_not_legit_logs():
+    # Skutečná smyčka z Qwen3-VL-2B (CPU benchmark): stejná věta dokola v jedné události
+    real_loop = (
+        "[00:00 - 00:16] Pohled na park s dlouhou cestou, která se táhne mezi stromy. "
+        "Kamera se pohybuje mírně doprava a některé stromy se zvedají. "
+        "Kamera se pohybuje mírně doprava a některé stromy se zvedají. "
+        "Kamera se pohybuje mírně doprava a některé stromy se zvedají."
+    )
+    assert ve.detect_generation_loop(real_loop, 15.6, 15.6) is True
+
+    # Rotující skoro-stejné věty („V horní / pravé / dolní části je vidět…“)
+    rotating = "[00:00 - 00:12] Testovací obrazovka. " + " ".join(
+        f"V {pos} části je vidět část obrazovky s červenými a modrými čarami, které se přesouvají."
+        for pos in ("horní", "pravé", "dolní")
+    )
+    assert ve.detect_generation_loop(rotating, 12, 12) is True
+
+    # Legitimní hustý log mluvící hlavy: podobné řádky, ale čas postupuje -> NEZASTAVOVAT
+    legit = "\n".join(
+        f"[00:{i * 5:02d} - 00:{i * 5 + 5:02d}] Muž v modré košili mluví do kamery a gestikuluje rukama. "
+        "| Záběr: polocelek, statická | Objekty: mikrofon | OCR: nic"
+        for i in range(9)
+    )
+    assert ve.detect_generation_loop(legit, 45, 45) is False
+
+    # Stejné řádky bez posunu času = smyčka
+    stuck = "\n".join("[00:10 - 00:15] Muž v modré košili mluví do kamery a gestikuluje rukama." for _ in range(4))
+    assert ve.detect_generation_loop(stuck, 45, 45) is True
+
+    # Halucinované časy daleko za koncem 12s klipu
+    overrun = (
+        "[00:00 - 00:05] Muž stojí u okna a dívá se ven.\n"
+        "[01:20 - 01:25] Muž stojí u okna a dívá se ven do zahrady.\n"
+        "[01:30 - 01:35] Muž se otáčí a odchází z místnosti pryč."
+    )
+    assert ve.detect_generation_loop(overrun, 12, 12) is True
+
+    # Krátké opakující se fragmenty polí (Záběr/OCR) se nepočítají
+    fields = "[00:00 - 00:05] Detail produktu. | OCR: nic | OCR: nic | OCR: nic"
+    assert ve.detect_generation_loop(fields, 12, 12) is False
+
+
+def test_collapse_repetitions_token_cycle_and_auto_max_tokens():
+    looped = (
+        "[00:00 - 00:16] Pohled na park s dlouhou cestou mezi stromy. "
+        "Kamera se pohybuje mírně doprava a některé stromy se zvedají. "
+        "Kamera se pohybuje mírně doprava a některé stromy se zvedají. "
+        "Kamera se pohybuje mírně doprava a některé stromy se zve\n"
+        "[00:05 - 00:10] Druhá událost zůstává zachována beze změny."
+    )
+    cleaned = ve.collapse_generation_repetitions(looped)
+    assert cleaned.count("Kamera se pohybuje mírně doprava") == 1
+    assert "Druhá událost zůstává zachována" in cleaned
+    events = ve.parse_timestamped_visual_events(cleaned, 0.0, 16.0, 16.0)
+    assert len(events) == 2
+
+    assert ve._has_token_cycle([5, 6, 7, 8, 9, 10] * 3) is True
+    assert ve._has_token_cycle(list(range(60))) is False
+
+    # Krátký klip už nečeká na 1600 tokenů, dlouhé okno dostane dostatečnou rezervu
+    assert ve.auto_max_new_tokens(12) < 1000
+    assert ve.auto_max_new_tokens(45) >= 1600
+    assert ve.auto_max_new_tokens(600) <= 2048
+
+
+def test_loop_stopping_criteria_stops_generation_with_real_tokenizer():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+
+    class _Tok:
+        def decode(self, ids, skip_special_tokens=True):
+            words = {1: "Kamera se pohybuje mírně doprava a některé stromy se zvedají.", 2: " "}
+            return "[00:00 - 00:10] Park. " + "".join(words.get(i, "") for i in ids)
+
+    stopper = ve._make_loop_stopping_criteria(_Tok(), prompt_len=4, window_end_sec=10, window_duration_sec=10, check_every=4)
+    ids = torch.tensor([[0, 0, 0, 0, 1, 2, 1, 2]])
+    assert bool(stopper(ids, None)[0]) is False  # zatím jen 2 opakování
+    ids = torch.tensor([[0, 0, 0, 0, 1, 2, 1, 2, 1, 2, 3, 3]])
+    assert bool(stopper(ids, None)[0]) is True
+    assert stopper.triggered is True
+
+
+def test_low_free_vram_switches_to_4bit_instead_of_windows_sysmem_spill(tmp_path, monkeypatch):
+    import contextlib
+    import types
+
+    fake_cuda = types.SimpleNamespace(
+        is_available=lambda: True,
+        is_bf16_supported=lambda: True,
+        device_count=lambda: 1,
+        empty_cache=lambda: None,
+        ipc_collect=lambda: None,
+        get_device_name=lambda i=0: "NVIDIA GeForce RTX 5060 Ti",
+        # Bionic Studio drží ve VRAM Gemmu -> volných jen 7 GB z 16 GB
+        mem_get_info=lambda dev=0: (int(7.0e9), int(16.0e9)),
+    )
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = fake_cuda
+    fake_torch.bfloat16 = "bf16"
+    fake_torch.float16 = "fp16"
+    fake_torch.float32 = "fp32"
+    fake_torch.inference_mode = contextlib.nullcontext
+
+    load_calls = []
+
+    class _FakeModel:
+        device = "cuda:0"
+
+        def eval(self):
+            return self
+
+    class _FakeModelCls:
+        @classmethod
+        def from_pretrained(cls, model_id, **kwargs):
+            load_calls.append(kwargs)
+            return _FakeModel()
+
+    class _FakeProcessorCls:
+        @classmethod
+        def from_pretrained(cls, model_id, **kwargs):
+            return cls()
+
+    class _FakeBnBConfig:
+        def __init__(self, **kw):
+            self.kw = kw
+
+    fake_tf = types.ModuleType("transformers")
+    fake_tf.__version__ = "5.24.1"
+    fake_tf.Qwen3VLForConditionalGeneration = _FakeModelCls
+    fake_tf.AutoProcessor = _FakeProcessorCls
+    fake_tf.BitsAndBytesConfig = _FakeBnBConfig
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+    monkeypatch.setattr(ve, "check_local_vlm_dependencies", lambda: {"ready": True, "bitsandbytes_ok": True, "missing": []})
+
+    backend = ve.LocalTransformersVLMBackend(cache_dir=str(tmp_path))
+    msgs = []
+    backend._load_model("internlm/CapRL-Video-4B", precision="Auto BF16", progress_callback=lambda f, m: msgs.append(m))
+
+    assert len(load_calls) == 1
+    assert "quantization_config" in load_calls[0]
+    assert backend._effective_4bit is True
+    assert "4-bit" in backend.device_label
+    assert any("Volná VRAM je jen 7.0 GB" in m for m in msgs)
+    assert backend.notices

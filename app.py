@@ -4031,6 +4031,14 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
                 self.after(0, lambda: self.lbl_status.configure(text="🔄 Ověřuji PyTorch / CUDA prostředí..."))
                 deps = check_local_vlm_dependencies()
                 if deps["ready"]:
+                    if not deps.get("cuda_available") and "cpu" not in precision.lower():
+                        warn = (
+                            "🐢 POZOR: PyTorch nevidí NVIDIA GPU (nainstalovaná CPU verze PyTorch nebo chybí ovladač).\n"
+                            "   Vision model poběží na CPU — analýza bude řádově pomalejší (minuty na každých pár sekund videa).\n"
+                            "   👉 Řešení: zavřete aplikaci a spusťte 'setup_vision_ai.bat' (PyTorch s CUDA 12.8),\n"
+                            "      nebo přepněte engine na '🖥️ Lokální API Server' (Bionic / LM Studio na GPU).\n\n"
+                        )
+                        self.after(0, lambda w=warn: self._append_vision_live(w))
                     return backend_type, model_id, api_url
                 if api_url_entry and api_url_entry.rstrip("/") != api.base_url:
                     api.base_url = api_url_entry.rstrip("/")
@@ -4161,11 +4169,29 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
                         elif results and results[0].get("saved_files"):
                             sf = results[0]["saved_files"]
                             extra = "\n\n💾 Automaticky uloženo:\n" + "\n".join(sf.values())
+                        perf_warns: list[str] = []
+                        for r in results:
+                            for w in r.get("perf_warnings") or []:
+                                if w not in perf_warns:
+                                    perf_warns.append(w)
+                        perf_bits = []
+                        for r in results:
+                            pf = r.get("perf") or {}
+                            if pf.get("device"):
+                                perf_bits.append(pf["device"])
+                                break
+                        total_elapsed = sum(float(r.get("elapsed_sec") or 0.0) for r in results)
+                        perf_bits.append(f"celkem {total_elapsed:.0f} s")
+                        extra += "\n\n⏱️ " + " • ".join(perf_bits)
+                        if perf_warns:
+                            extra += "\n\n" + "\n\n".join(perf_warns[:3])
                         self._set_busy(
                             False,
-                            f"✅ Vizuální AI log hotov ({len(results)} videí, {total_ev} timestampovaných událostí)!",
+                            f"✅ Vizuální AI log hotov ({len(results)} videí, {total_ev} timestampovaných událostí, "
+                            f"{total_elapsed:.0f} s)!",
                         )
-                        messagebox.showinfo(
+                        show_fn = messagebox.showwarning if perf_warns else messagebox.showinfo
+                        show_fn(
                             "Vizuální AI Log dokončen",
                             f"Úspěšně analyzováno {len(results)} videí ({total_ev} událostí, {total_cuts} střihů).{extra}",
                         )
