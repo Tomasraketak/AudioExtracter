@@ -2399,67 +2399,170 @@ class BionicMediaStudioApp(BaseWindow):
         tab.grid_columnconfigure(0, weight=1)
         tab.grid_rowconfigure(0, weight=1)
 
-        help_box = ctk.CTkTextbox(tab, font=vl.font("body"), wrap="word")
+        help_box = ctk.CTkTextbox(tab, font=vl.font("body"), wrap="word", text_color=vl.MUTED, spacing1=2, spacing3=2)
         help_box.grid(row=0, column=0, padx=12, pady=12, sticky="nsew")
 
-        guide_text = """====================================================================
-KOMPLETNÍ PRŮVODCE APLIKACÍ BIONIC MEDIA & AUDIO STUDIO (PRO EDITION)
-====================================================================
+        guide_text = """NÁVOD K POUŽITÍ · BIONIC MEDIA & AUDIO STUDIO
 
-Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI přepisem (Whisper Turbo) a profesionálními Reels titulky pro DaVinci Resolve.
+Plně lokální aplikace pro práci s videem a zvukem, přesný AI přepis (Whisper Turbo), Reels titulky pro DaVinci Resolve, vizuální AI log a identifikaci aktuátorů TVC z videa. Nic se neodesílá do cloudu.
 
---------------------------------------------------------------------
-1. PROČ JSOU PŘEPISY A TITULKY MNOHEM PŘESNĚJŠÍ (NOVÉ TECHNOLOGIE)
---------------------------------------------------------------------
-• Kalibrované Alignment Heads pro Whisper Turbo:
-  Lokální GGUF model automaticky používá 6 oficiálně kalibrovaných pozornostních hlav OpenAI (`[2,4], [2,11], [3,3], [3,6], [3,11], [3,14]`) a oficiálních 88 `suppress_ids`, takže word-level časování sedí přesně na slabiku (existující cache v `models_cache` se opraví automaticky bez znovupřevodu!).
-• Hlasová předúprava (Čištění hlasu):
-  Před přepisem se odfiltruje dunění (< 80 Hz), šum (> 7.8 kHz) a dynamicky se vyrovná hlasitost řeči (`dynaudnorm`).
-• Anti-halucinační ochrana (Anti-halucinace):
-  Laděné Silero VAD + `hallucination_silence_threshold` + detektor opakovacích smyček a fantomových frází („Titulky vytvořil...“, hudební halucinace v tichu).
-• Slovník pojmů a oprav (Glossary):
-  Pojmy a pravidla (`DaVinci Resolve, da vinči -> DaVinci Resolve, setap -> setup`) se ukládají mezi spuštěními, předávají se přímo jako `initial_prompt` do Whisperu, do promptu Gemmy 4 i jako deterministická oprava!
-• Chytré dávkové opravy v Gemma 4 12B QAT s nápovědou jistoty a guardraily:
-  - Dlouhá videa se opravují v překrývajících se kontextových dávkách (bez ztráty číslování a bez přetečení kontextu!).
-  - Nízká teplota (0.12) zabraňuje vymýšlení a přepisování správných vět.
-  - Whisper předává Gemmě konkrétní nejistá slova (`prob < 0.65`), takže se model soustředí přesně na místa, kde došlo k přeslechu.
-  - Ochranné guardraily zablokují případné halucinace nebo sloučení řádků.
-  - `SequenceMatcher` zarovnání slov zachová přesné Whisper časy všech nezměněných slov i tehdy, když Gemma dvě slova sloučí (např. `da vinči` → `DaVinci`).
-• Lingvistické dělení bloků (čeština / slovenština / angličtina):
-  Nenechává viset předložky/spojky (`v, k, s, z, na, do, se, a, the...`) na konci titulku, drží čísla s jednotkami (`16 GB`, `5060 Ti`) a automaticky uzavírá mikro-mezery (< 120 ms) proti problikávání.
+────────────────────────────────────────────────────────────
+0. ZÁKLADY OVLÁDÁNÍ
+────────────────────────────────────────────────────────────
+• Levý panel – fronta souborů:
+  - Soubory přetáhněte do rámečku vlevo nahoře (nebo celou složku), případně použijte Vybrat soubory.
+  - Kliknutím na řádek soubor vyberete (jantarový obrys). Pod frontou se zobrazí délka, velikost, video a audio stopa.
+  - Křížkem odeberete jeden soubor, Vyčistit seznam vyprázdní celou frontu.
+• Výstupní složka: prázdné pole = výsledky se ukládají vedle originálu. Tlačítkem … vyberete jinou složku, Otevřít ji zobrazí v průzkumníku.
+• Spodní lišta: stav aktuální úlohy, průběh a Zrušit úlohu (bezpečně ukončí běžící FFmpeg / přepis / analýzu).
+• Hlavní akce každé záložky je tlačítko s jantarovým obrysem. Ostatní tlačítka jsou pomocné nástroje.
+• Nastavení (modely, styly, slovník, cesty) se ukládá do settings.json a obnoví se při dalším spuštění.
 
---------------------------------------------------------------------
-2. REELS TITULKY, NÁSTROJE EDITORU & DAVINCI RESOLVE EXPORT
---------------------------------------------------------------------
-• Šablony vzhledu (1-Click Presets): Hormozi Viral, Modern Creator, Neon Tech, Podcast Box, Cinematic Minimal, Viral Word-by-Word + možnost uložit vlastní preset (`Uložit styl`).
+────────────────────────────────────────────────────────────
+1. AUDIO – EXTRAKCE A KONVERZE
+────────────────────────────────────────────────────────────
+• Vytáhne zvuk z videa (MP4, MOV, MKV, AVI, WEBM) nebo převede audio mezi formáty.
+• Formáty: MP3, AAC, M4A, WAV (PCM 16-bit), FLAC, OGG, OPUS. Bitrate 64–320 kb/s, vzorkování původní / 48 / 44,1 / 22,05 / 16 kHz, kanály původní / stereo / mono.
+• Vyrovnat hlasitost = normalizace EBU R128 (vhodné pro podcasty a mluvené slovo).
+• Zpracují se všechny soubory ve frontě.
+
+────────────────────────────────────────────────────────────
+2. VIDEO – KONVERZE (MP4 ⇄ MOV / MKV / WEBM / AVI)
+────────────────────────────────────────────────────────────
+• Stream Copy: bleskový převod kontejneru bez rekomprese a bez ztráty kvality.
+• GPU NVENC H.264 / HEVC: rychlé kódování na grafice NVIDIA. Dostupnost NVENC se před spuštěním ověří, jinak se použije CPU.
+• CPU x264: softwarové kódování, nejvyšší kompatibilita.
+• Kvalita CRF/CQ 15–28 (nižší číslo = lepší obraz, větší soubor) a volitelné zmenšení na 1080p / 720p / 480p.
+
+────────────────────────────────────────────────────────────
+3. YOUTUBE – STAHOVÁNÍ
+────────────────────────────────────────────────────────────
+• Vložte odkaz (Vložit ze schránky), Načíst info o videu ukáže název, kanál, délku a dostupná rozlišení.
+• Stáhne video (MP4, MOV, MKV) do zvoleného maximálního rozlišení nebo jen zvuk (MP3, AAC, WAV).
+• Volitelně se stažený soubor hned přidá do fronty a vybere, takže na něj můžete rovnou pustit přepis nebo konverzi.
+
+────────────────────────────────────────────────────────────
+4. REELS TITULKY A OVERLAY PRO DAVINCI RESOLVE
+────────────────────────────────────────────────────────────
+Postup:
+  1) Vyberte video vlevo (nebo tlačítkem Import načtěte hotové .SRT / .VTT / .ASS).
+  2) Volitelně nastavte Časový výřez (Od / Do s přesností na milisekundy), počet slov na titulek, Kontext / Téma a Slovník / Opravy.
+  3) Klikněte na 1. Přepsat (Whisper Turbo) + Opravit (Gemma 4). Text se objeví v editoru, kde ho můžete ručně upravit.
+  4) Vpravo zvolte vzhled a klikněte na 2. Vygenerovat Reels Video Overlay / Titulky.
+• Přepínače nad tlačítkem přepisu:
+  - Oprava Gemma 4: kontextová korektura přeslechů v lokálním LLM (Bionic Studio / LM Studio).
+  - Čištění hlasu: před přepisem odfiltruje dunění (< 80 Hz), šum (> 7,8 kHz) a vyrovná hlasitost řeči.
+  - Anti-halucinace: Silero VAD, hallucination_silence_threshold a detektor opakovacích smyček a fantomových frází v tichu.
+• Slovník pojmů (např. „DaVinci Resolve, da vinči -> DaVinci Resolve“) se předává Whisperu jako initial_prompt, Gemmě do promptu a nakonec se aplikuje i deterministicky.
 • Nástroje editoru:
-  - `Import`: Načte existující `.SRT`, `.VTT` nebo `.ASS` titulky pro úpravu, opravu v Gemmě nebo export do DaVinci.
-  - `Nahradit`: Hromadné hledání a nahrazení napříč všemi titulky se zachováním karaoke časování.
-  - `Časování`: Okamžitě odstraní překryvy a mikro-mezery a přepočítá QA skóre.
-  - `±ms`: Globální posun všech titulků (např. `-50` ms pro svižnější nástup před řečí).
-  - `Opravy / QA`: Zobrazí přesný seznam změn z Gemmy (před → po) i podezřelé/rychlé/nejisté bloky.
-  - `↩ Zpět`: Jedním kliknutím vrátí titulky do stavu před opravou z Gemmy.
-• Export do DaVinci Resolve:
-  1) **Průhledné .MOV (ProRes 4444 Alpha)** *(Doporučeno)* — profesionální 10-bit kodek s Alfa kanálem, plynulé přehrávání v DaVinci Resolve na stopě V2!
-  2) **Průhledné .MOV (QuickTime Animation qtrle)** — univerzální bezztrátová průhlednost.
-  3) **Černé pozadí / Zelené plátno .MP4** — malé soubory (NVENC s automatickým fallbackem na CPU x264).
-  4) **Přímé vypálení (Burn-in)** — volitelně s funkcí **Center Crop 9:16** (bez černých pruhů) a frame-accurate ořezem!
-  5) Vedle videa se vždy automaticky uloží soubory `.ASS`, `.SRT` i `.VTT`.
+  - Import: načte .SRT / .VTT / .ASS.
+  - Nahradit: hromadné hledání a nahrazení se zachováním karaoke časování.
+  - Časování: odstraní překryvy a mikro-mezery (< 120 ms) a přepočítá QA skóre.
+  - ±ms: globální posun všech titulků (např. -50 ms pro svižnější nástup).
+  - Opravy / QA: seznam změn z Gemmy (před → po) a podezřelé, rychlé nebo nejisté bloky.
+  - Zpět: vrátí stav před opravou z Gemmy.
+• Vzhled: šablony (Hormozi Viral, Modern Creator, Neon Tech, Podcast Box, Cinematic Minimal, Viral Word-by-Word), vlastní šablony přes Uložit styl, font, velikost, barvy (tlačítko … otevře výběr barvy), obrys, pozice, karaoke režim, VELKÁ PÍSMENA, pop-in animace a Safe Zone v náhledu.
+• Režimy exportu:
+  1) Průhledné .MOV ProRes 4444 Alpha (doporučeno) – 10-bit s alfa kanálem, stačí dát na stopu V2 v DaVinci Resolve.
+  2) Průhledné .MOV QuickTime Animation (qtrle) – bezztrátová průhlednost.
+  3) Černé pozadí / zelené plátno .MP4 (green #00FF00 pro 3D Keyer) – malé soubory, NVENC s fallbackem na x264.
+  4) Přímé vypálení do videa (burn-in), volitelně se středovým ořezem na 9:16.
+  Vedle výstupu se vždy uloží i .ASS, .SRT a .VTT.
+• Proč je přepis přesný: GGUF Whisper Turbo používá oficiálně kalibrované alignment heads a suppress_ids (časování slov sedí na slabiku), Gemma 4 opravuje v překrývajících se dávkách s nízkou teplotou, dostává konkrétní nejistá slova (prob < 0,65) a SequenceMatcher zachová původní časy nezměněných slov. Dělení bloků nenechává viset předložky na konci řádku a drží čísla s jednotkami (16 GB, 5060 Ti).
 
---------------------------------------------------------------------
-3. VIZUÁLNÍ AI LOG PRO AI VIDEO EDITING (CapRL-Video-4B & Qwen3-VL)
---------------------------------------------------------------------
-• Analyzuje jednotlivé video, celou frontu nebo celou složku videí (včetně podsložek) a vytváří podrobný chronologický timestampovaný popis toho, co se v obraze děje a nachází (osoby, oblečení, akce, typ záběru, pohyb kamery, objekty, OCR texty na obrazovce, střihy).
-• Dva 100 % lokální režimy běhu u vás na PC:
-  1) **Lokální GPU (PyTorch / HuggingFace)**: Přímý běh `internlm/CapRL-Video-4B` (RL-trénovaný specialista na husté timestampované popisy videí) nebo `Qwen/Qwen3-VL-4B-Instruct` / `8B` na GPU (RTX 5060 Ti 16 GB). První instalace proběhne jedním kliknutím přes `setup_vision_ai.bat`. Modely se ukládají do `models_cache/hf_vlm`.
-  2) **Lokální API Server**: Funguje okamžitě bez doinstalování PyTorch přes vaše **Bionic Studio / LM Studio** (stačí načíst GGUF model `Qwen3-VL-4B-Instruct` nebo `8B`), **Ollama** nebo **vLLM**.
-• Volitelně umí připojit i **Whisper Turbo zvukový přepis** (vznikne sjednocená multimodální časová osa `[OBRAZ]` + `[ŘEČ]`), podporuje **Resume** (přeskakování již zpracovaných klipů ve složce) a vyhledávání napříč všemi analyzovanými videi.
-• Exporty připravené pro AI Video Editing & DaVinci Resolve:
-  - `.visual_log.json` — strojově čitelný JSON pro AI video editing agenty / skripty
-  - `.visual_log.md` — přehledný Markdown pro vložení do LLM střihače
-  - `.visual_log.srt` — titulková stopa pro rychlý náhled v přehrávači / NLE
-  - `.markers.edl` — barevné Timeline Markery pro DaVinci Resolve (`Timeline -> Import -> Timeline Markers from EDL`)
-  - `_AI_EDITING_MASTER_INDEX.json / .md` — kompletní index celé složky videí v jednom souboru!
+────────────────────────────────────────────────────────────
+5. VIZUÁLNÍ LOG PRO AI VIDEO EDITING (CapRL-Video-4B, Qwen3-VL)
+────────────────────────────────────────────────────────────
+• Analyzuje vybrané video, celou frontu nebo celou složku (i s podsložkami) a vytvoří chronologický popis s časovými značkami: osoby, akce, typ záběru, pohyb kamery, objekty, texty na obrazovce (OCR) a střihy.
+• Dva lokální režimy:
+  1) Lokální GPU (PyTorch / HuggingFace): internlm/CapRL-Video-4B nebo Qwen3-VL-4B/8B přímo na grafice. Jednorázová instalace: setup_vision_ai.bat. Modely se ukládají do models_cache/hf_vlm. Uvolnit VRAM model vyhodí z paměti grafiky.
+  2) Lokální API server: Bionic Studio / LM Studio (načtěte GGUF Qwen3-VL-4B-Instruct nebo 8B), Ollama nebo vLLM. Funguje bez PyTorch. Spojení ověříte tlačítkem Ověřit.
+• Volitelně: detekce střihů (FFmpeg scene cuts), připojení zvukového přepisu (společná osa [OBRAZ] + [ŘEČ]), přeskočení již hotových videí ve složce a automatické ukládání.
+• Výstupy: .visual_log.json (pro skripty a AI agenty), .visual_log.md (pro LLM střihače), .visual_log.srt (náhled v přehrávači), .markers.edl (Timeline -> Import -> Timeline Markers from EDL v DaVinci Resolve) a _AI_EDITING_MASTER_INDEX.json / .md pro celou složku.
+• Pole Hledat prohledá události napříč všemi analyzovanými videi.
+
+────────────────────────────────────────────────────────────
+6. AI PŘEPIS A BIONIC STUDIO
+────────────────────────────────────────────────────────────
+• Vyberte soubor vlevo, model (Bionic Studio whisper-large-v3-turbo bez stahování, nebo large-v3 / medium / small / base), jazyk a výpočetní jednotku (GPU CUDA / CPU INT8) a klikněte na Spustit AI přepis.
+• Časové značky [MM:SS] lze zapnout nebo vypnout. Výsledek uložíte jako .TXT, .SRT nebo .VTT, nebo ho zkopírujete.
+• Bionic / LM Studio: zadejte adresu serveru (výchozí http://localhost:1235/v1), tlačítkem Test ověřte spojení a vyberte model. AI úkol nabízí shrnutí, opravu přepisu, článek, úkoly a časovou osu, virální hooky nebo překlad do češtiny / angličtiny. Výsledek se připojí pod přepis.
+• Poslat do Reels titulků přenese přepis i s časováním slov do záložky Reels titulky.
+
+────────────────────────────────────────────────────────────
+7. TVC / ACTID – IDENTIFIKACE AKTUÁTORU Z VIDEA (Daidalos / Ariadna V2)
+────────────────────────────────────────────────────────────
+K čemu to je:
+  Z videa (24–100 fps) a záznamu .actid z diagnostické konzole změří skutečný pohyb trysky TVC nebo klapky tahu a vydá parametry aktuátoru (zpoždění, vlastní frekvence, tlumení, maximální rychlost a zrychlení, vůle, zisk) pro firmware Ariadny V2 a pro simulátor LandSim_Light. Hodiny kamery se synchronizují s Masterem podle barev RGB LED, terče se sledují s přesností pod pixel.
+
+Co je potřeba jednou nainstalovat:
+  Záložka potřebuje další knihovny (numpy, scipy, opencv-python, matplotlib), které nejsou v základní instalaci. Ve složce aplikace spusťte:
+    .venv\\Scripts\\pip install -r tools\\actid_video\\requirements.txt
+  Volitelně PyQt6 pro pohodlnější okno setupu (jinak se otevře jednodušší okno v Tkinter).
+  Pokud knihovny chybí, aplikace to po kliknutí na Setup nebo Spustit ohlásí.
+
+Příprava měření:
+  • Kamera na stativu, kolmo na rovinu pohybu měřené osy, ostrý obraz, stálé světlo. Snímková frekvence 24–100 fps (ideálně 100 fps, např. Sony a6300 1080p100).
+  • RGB LED Masteru musí být celou dobu v záběru a nesmí být přepálená do bíla (raději ubrat expozici).
+  • Pohyblivý terč (černobílý kvadrantový „X“ terč) nalepte na trysku, páku serva nebo klapku.
+  • Alespoň jeden referenční terč nalepte na pevný rám – program podle něj odečte otřesy stativu.
+  • Spusťte záznam kamery, potom ACTID test v diagnostické konzoli. Soubor actid_<osa>_*.actid si uložte.
+
+Postup v aplikaci:
+  1) Video: přetáhněte video do fronty vlevo, vyberte ho a klikněte na Z fronty, nebo ho najděte přes Vybrat….
+  2) Záznam .actid: Vybrat… a zvolte soubor actid_<osa>_*.actid. Z něj se pozná osa (X/Y = TVC, C = klapka).
+  3) Klikněte na Označit LED a terče (Setup). Na prvním snímku:
+     - režim 1 – klikněte na RGB LED Masteru (žlutý kroužek), nebo použijte Auto-detekce LED,
+     - režim 2 – klikněte přesně na střed pohyblivého terče (křížení kvadrantů, zelený kroužek),
+     - režim 3 – klikněte na referenční terč na rámu (modrý kroužek),
+     - upravte poloměr LED a terče tak, aby kroužek objal celý terč, zvolte umístění terče a readout,
+     - Uložit a pokračovat. Setup se uloží do <video>_actid_setup.json ve výstupní složce a příště už nemusíte klikat znovu. Vymazat terče smaže pohyblivé i referenční body.
+  4) Nastavte parametry (viz níže) a klikněte na Spustit ACTID analýzu. Průběh se ukazuje ve spodní liště a v logu záložky.
+  5) Po dokončení otevřete Otevřít HTML zprávu.
+
+Parametry:
+  • Umístění terče:
+     - auto = podle osy z .actid (tryska pro X/Y, klapka pro C),
+     - nozzle = terč je přímo na trysce,
+     - servo = terč je na páce serva; úhel se přepočte na trysku (převod 2 : 1),
+     - clamp = terč je na klapce tahu.
+  • Zdroj úhlu:
+     - trajectory = úhel z kružnice / elipsy, kterou opisuje terč (nezávislé na měřítku, málo šumu),
+     - orientation = úhel z natočení kvadrantů terče (bez zkreslení měřítka),
+     - auto (doporučeno) = vybere lepší metodu; u malých výchylek (např. TVC ±5°) zkombinuje nízký šum trajektorie s přesným měřítkem z natočení.
+  • Readout [ms]: doba čtení rolling shutteru snímače, používá se ke korekci času řádků. Výchozí 4,5 ms platí pro Sony a6300 1080p100; pro jinou kameru zadejte její hodnotu.
+  • Bootstrap: počet převzorkování přes úseky testu pro výpočet nejistot (výchozí 16, 0 = vypnout a zrychlit).
+
+Kontrola výsledků (vždy před použitím čísel):
+  • Hodiny / LED hrany: nejistota a P95 překročení intervalu < 1 ms. Skutečné FPS z LED se může lišit od FPS v metadatech (běžné u Sony HFR / S&Q) – to je v pořádku, počítá se se skutečným.
+  • Klasifikace LED a matice záměn 8×8: téměř čistě diagonální (> 95 %). Pokud se pletou barvy, LED je přepálená – snižte expozici.
+  • Varování o rozdílu trajektorie a natočení terče: kamera není kolmo, terč se uvolnil nebo je rozostřený.
+  • Vybraný model a R²: čím blíž 1, tím lépe model popisuje skutečný pohyb.
+
+Výstupy (ve výstupní složce, jinak vedle videa):
+  • actid_<osa>_report.html – česká zpráva s grafy: rezidua hodin a matice záměn LED, příkaz vs. skutečnost po skupinách (skoky, rampy, malý a velký sinus, PRBS), metriky skoků, saturace rychlosti, Bodeho graf, porovnání modelů a doporučené parametry.
+  • actid_<osa>_result.json – všechny parametry s nejistotami a jednotkami, blok ariadna_recommendations (gim.servo_wn_rads, gim.lag_s, srv.tvc_us_per_deg, srv.tvc_*_trim_us, srv.clamp_*_us, srovnání s DG_CLAMP_RATE) a blok landsim_recommendations pro tvc_sim.py v LandSim_Light.
+  • actid_<osa>_timeseries.csv – časové řady v čase Masteru (příkaz, barva LED, změřený úhel, rychlost, zrychlení, výstup modelu, reziduum).
+
+Příkazová řádka (stejná funkce bez GUI):
+    python tools/actid_video/actid_video.py VIDEO.MP4 RUN.actid --setup
+    python tools/actid_video/actid_video.py VIDEO.MP4 RUN.actid --out DIR --mount nozzle --angle-source auto --readout-ms 4.5 --bootstrap 16
+  Automatický test na syntetickém videu: make actidvideo (nebo pytest tests/test_actid_video.py).
+  Podrobný manuál: docs/ACTID_VIDEO_MANUAL_CS.md.
+
+Časté problémy:
+  • „Chybí setup terčů“ – nejdřív spusťte Označit LED a terče (Setup) pro stejné video a stejnou výstupní složku.
+  • „Chybí knihovny pro actid_video“ – nainstalujte tools/actid_video/requirements.txt (viz výše).
+  • Málo shodných LED hran – LED je mimo kroužek, přepálená nebo zakrytá; zvětšete poloměr LED nebo použijte Auto-detekce LED.
+  • Ztracené řádky v .actid (výpadek USB) se doplní z plánu testu automaticky; plán se bere z lokální kopie Daidalos_Landing_Rocket_Code (proměnná DAIDALOS_REPO), jinak z vestavěné kopie.
+
+────────────────────────────────────────────────────────────
+8. INSTALACE, AKTUALIZACE A ŘEŠENÍ PROBLÉMŮ
+────────────────────────────────────────────────────────────
+• setup.bat nainstaluje základ do .venv, setup_vision_ai.bat přidá PyTorch s CUDA pro lokální Vision modely.
+• Zástupce na Ploše (update_and_launch.py) při každém spuštění stáhne nejnovější verzi a při změně requirements.txt doinstaluje knihovny.
+• GPU / NVENC: štítek vpravo nahoře ukazuje, zda je k dispozici grafika. Bez ní vše běží na CPU, jen pomaleji.
+• Neočekávané chyby se zapisují do app_errors.log ve složce aplikace a zobrazí se v dialogu.
 """
         help_box.insert("1.0", guide_text)
         help_box.configure(state="disabled")
@@ -4452,9 +4555,9 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
         if getattr(self, "selected_file", None):
             self.entry_actid_video.delete(0, "end")
             self.entry_actid_video.insert(0, str(self.selected_file))
-        elif getattr(self, "file_queue", None):
+        elif getattr(self, "files", None):
             self.entry_actid_video.delete(0, "end")
-            self.entry_actid_video.insert(0, str(self.file_queue[0]))
+            self.entry_actid_video.insert(0, str(self.files[0]))
         else:
             messagebox.showinfo("Prázdná fronta", "V levé frontě zatím není žádný video soubor.")
 

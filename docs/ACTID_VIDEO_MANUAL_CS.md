@@ -2,7 +2,7 @@
 
 *(Sekce připravená k vložení do `Daidalos_Landing_Rocket_Code/USER_MANUAL.md` za kap. 18.3.)*
 
-Program `tools/actid_video/actid_video.py` (dostupný také přímo v záložce **🚀 TVC / ACTID Analýza** v aplikaci `AudioExtracter`) ze záznamu kamery (24–100 fps) a souboru `.actid` spočítá skutečný pohyb TVC nebo klapky a vydá parametry pro firmware Ariadny V2 a simulátor `LandSim_Light`.
+Program `tools/actid_video/actid_video.py` (dostupný také přímo v záložce **TVC / ACTID** v aplikaci `AudioExtracter`) ze záznamu kamery (24–100 fps) a souboru `.actid` spočítá skutečný pohyb TVC nebo klapky a vydá parametry pro firmware Ariadny V2 a simulátor `LandSim_Light`.
 
 #### Instalace závislostí (Windows i Linux, Python 3.10+)
 
