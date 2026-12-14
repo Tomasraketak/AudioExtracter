@@ -147,8 +147,23 @@ Přejděte na záložku **👁️ Vizuální Log (AI Editing)** — ideální p�
 
 ---
 
+### 8. 🚀 Identifikace TVC a klapky tahu z videa (`actid_video` — Daidalos / Ariadna V2)
+Přejděte na záložku **🚀 TVC / ACTID Analýza** nebo spusťte nástroj přímo z příkazové řádky:
+```bash
+pip install -r tools/actid_video/requirements.txt
+python tools/actid_video/actid_video.py VIDEO.MP4 RUN.actid --setup
+```
+* **Synchronizace hodin z RGB LED:** 8třídní klasifikace barev LED s učením prahů ze záznamu `.actid`, DP zarovnání sekvencí, intervalový LP odhad `t_master = a + b · t_video` (odolný proti HFR metadatům i driftu hodin kamery, chyba < 1 ms) a korekce rolling shutteru.
+* **Sledování kvadrantových terčů pod pixel:** sedlový detektor X-křížení + `cornerSubPix` + 2. úhlová harmonika natočení, odečtení referenčního terče (otřesy stativu), porovnání trajektorie (kružnice/elipsa) s natočením terče.
+* **Vyhodnocení po skupinách & společný nelineární model:** skoky, rampy, Bodeho grafy (malý vs. velký sinus), PRBS, společný fit modelu (`τ`, `ωn`, `ζ`, `Vmax`, `Amax`, vůle, pásmo necitlivosti) s nejistotami (bootstrap) a porovnáním s 1. a 2. řádem.
+* **Výstupy:** `actid_<osa>_result.json` (včetně doporučených parametrů pro firmware **Ariadna V2** a simulátor **LandSim_Light**), `actid_<osa>_timeseries.csv` a kompletní česká HTML zpráva `actid_<osa>_report.html`. Podrobný český návod viz [`docs/ACTID_VIDEO_MANUAL_CS.md`](docs/ACTID_VIDEO_MANUAL_CS.md).
+
+---
+
 ## 🗂️ Struktura projektu
-* `app.py` – Hlavní GUI aplikace (CustomTkinter + Drag & Drop + trvalé ukládání nastavení a presetů).
+* `app.py` – Hlavní GUI aplikace (CustomTkinter + Drag & Drop + trvalé ukládání nastavení a presetů, včetně záložky **🚀 TVC / ACTID Analýza**).
+* `tools/actid_video/` – Samostatný i integrovaný analyzátor videa ACTID (`actid_video.py`, `actid_parser.py`, `plan_loader.py`, `led_sync.py`, `target_tracker.py`, `signal_analysis.py`, `model_fit.py`, `report.py`, `gui.py`, `synthetic.py`, `requirements.txt`).
+* `docs/ACTID_VIDEO_MANUAL_CS.md` – Český návod (kap. 18.4) k vyhodnocení videa ACTID.
 * `vision_engine.py` – Lokální Vision AI jádro pro `CapRL-Video-4B` a `Qwen3-VL` (přímý PyTorch/Transformers GPU backend i OpenAI Vision API server, FFmpeg extrakce snímků & detekce střihů, normalizace timestampů, multimodální spojení s audiem a exporty `.JSON` / `.MD` / `.SRT` / DaVinci `.EDL` + Master Index složky).
 * `subtitle_processor.py` – Dedikované jádro pro zpracování titulků: anti-halucinační filtr, oprava BPE/interpunkce, lingvistické dělení bloků bez sirotků, `SequenceMatcher` zarovnání časů, slovník pojmů, SRT/VTT/ASS import/export a QA diagnostika.
 * `reels_engine.py` – Dávková kontextová korektura přes Gemma 4 12B QAT s guardraily a diffem, šablony vzhledu, bezchybný `.ASS` generátor, živý náhled se Safe Zone a DaVinci Resolve ProRes 4444 / qtrle / NVENC / x264 renderer.
@@ -156,7 +171,7 @@ Přejděte na záložku **👁️ Vizuální Log (AI Editing)** — ideální p�
 * `gguf_whisper_loader.py` – Offline GGUF ➔ CTranslate2 konvertor s oficiálními kalibrovanými alignment heads pro `whisper-large-v3-turbo` a automatickou opravou existující cache.
 * `media_engine.py` – FFmpeg jádro s reálným ověřením NVENC, detekcí FPS a rotace videa, dynamickou detekcí GPU a bezpečným ukončováním procesů.
 * `youtube_engine.py` – Modul pro stahování YouTube videí a audia (`MP4`, `MOV`, `MKV`, `MP3`, `AAC`, `WAV`) s NVENC/x264 fallbackem.
-* `tests/` – Automatizovaná testovací sada (`pytest`) ověřující titulkovou pipeline i Vision AI engine (`test_subtitle_pipeline.py`, `test_vision_engine.py`).
+* `tests/` – Automatizovaná testovací sada (`pytest`) ověřující titulkovou pipeline, Vision AI engine i ACTID video analyzátor (`test_subtitle_pipeline.py`, `test_vision_engine.py`, `test_actid_video.py`; spuštění `make actidvideo`).
 * `setup.bat`, `setup_vision_ai.bat` & `run.bat` – Jednoklikový instalátor základu (s přepínačem `--with-vision` včetně GPU PyTorch+Transformers pro `CapRL-Video-4B` / `Qwen3-VL`) a rychlý auto-update spouštěč pro Windows.
 * `update_and_launch.py` – Auto-update spouštěč zástupce na Ploše (při každém kliknutí ověří a stáhne nejnovější `main` z GitHubu, při změně `requirements.txt` doinstaluje balíčky a otevře aplikaci).
 * `create_shortcut.py` & `generate_icon.py` – Generátor ikony a auto-update zástupce na Plochu Windows.

@@ -615,6 +615,7 @@ class BionicMediaStudioApp(BaseWindow):
         self.tab_reels = self.tabview.add("🔥 Reels Titulky & Overlay (DaVinci)")
         self.tab_vision = self.tabview.add("👁️ Vizuální Log (AI Editing)")
         self.tab_ai = self.tabview.add("🤖 AI Přepis & Bionic Studio")
+        self.tab_actid = self.tabview.add("🚀 TVC / ACTID Analýza")
         self.tab_help = self.tabview.add("📖 Návod & Nastavení")
 
         self._build_tab_audio()
@@ -623,6 +624,7 @@ class BionicMediaStudioApp(BaseWindow):
         self._build_tab_reels()
         self._build_tab_vision()
         self._build_tab_ai()
+        self._build_tab_actid()
         self._build_tab_help()
 
         # ==================== SPODNÍ STAVOVÝ ŘÁDEK & PROGRESS ====================
@@ -4321,6 +4323,298 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
         with open(save_path, "w", encoding="utf-8") as f:
             f.write(data)
         self.lbl_status.configure(text=f"💾 Vizuální log uložen do: {save_path}")
+
+    # =========================================================================
+    #  ZÁLOŽKA: 🚀 TVC / ACTID ANALÝZA (Daidalos / Ariadna V2)
+    # =========================================================================
+    def _build_tab_actid(self):
+        tab = self.tab_actid
+        tab.grid_columnconfigure(0, weight=1)
+        tab.grid_rowconfigure(4, weight=1)
+
+        self._actid_last_html: Path | None = None
+        self._actid_running = False
+
+        header = ctk.CTkLabel(
+            tab,
+            text=(
+                "🚀 Identifikace TVC a klapky tahu z videa (Daidalos / Ariadna V2 — actid_video)\n"
+                "Synchronizuje hodiny kamery z RGB LED Masteru, sleduje kvadrantové terče s přesností pod pixel "
+                "a vygeneruje parametry pro Ariadnu V2 a LandSim_Light."
+            ),
+            font=ctk.CTkFont(size=12),
+            justify="left",
+            anchor="w",
+        )
+        header.grid(row=0, column=0, padx=14, pady=(10, 8), sticky="ew")
+
+        # File pickers
+        fbox = ctk.CTkFrame(tab, corner_radius=10)
+        fbox.grid(row=1, column=0, padx=14, pady=4, sticky="ew")
+        fbox.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(fbox, text="Video (24–100 fps):").grid(row=0, column=0, padx=10, pady=6, sticky="w")
+        self.entry_actid_video = ctk.CTkEntry(fbox, placeholder_text="Vyberte video nebo použijte vybraný soubor z fronty vlevo")
+        self.entry_actid_video.grid(row=0, column=1, padx=6, pady=6, sticky="ew")
+        ctk.CTkButton(fbox, text="Z fronty", width=74, command=self._actid_use_queue_video).grid(row=0, column=2, padx=(2, 4), pady=6)
+        ctk.CTkButton(fbox, text="Vybrat…", width=80, command=self._actid_pick_video).grid(row=0, column=3, padx=(2, 10), pady=6)
+
+        ctk.CTkLabel(fbox, text="Záznam .actid:").grid(row=1, column=0, padx=10, pady=6, sticky="w")
+        self.entry_actid_log = ctk.CTkEntry(fbox, placeholder_text="Vyberte soubor actid_<osa>_*.actid z diagnostické konzole")
+        self.entry_actid_log.grid(row=1, column=1, columnspan=2, padx=6, pady=6, sticky="ew")
+        ctk.CTkButton(fbox, text="Vybrat…", width=80, command=self._actid_pick_log).grid(row=1, column=3, padx=(2, 10), pady=6)
+
+        # Parameters row
+        pbox = ctk.CTkFrame(tab, corner_radius=10)
+        pbox.grid(row=2, column=0, padx=14, pady=4, sticky="ew")
+
+        ctk.CTkLabel(pbox, text="Umístění terče:").pack(side="left", padx=(10, 4), pady=8)
+        self.combo_actid_mount = ctk.CTkComboBox(pbox, values=["auto", "nozzle", "servo", "clamp"], width=105)
+        self.combo_actid_mount.set("auto")
+        self.combo_actid_mount.pack(side="left", padx=4, pady=8)
+
+        ctk.CTkLabel(pbox, text="Zdroj úhlu:").pack(side="left", padx=(10, 4), pady=8)
+        self.combo_actid_angle = ctk.CTkComboBox(pbox, values=["auto", "trajectory", "orientation"], width=115)
+        self.combo_actid_angle.set("auto")
+        self.combo_actid_angle.pack(side="left", padx=4, pady=8)
+
+        ctk.CTkLabel(pbox, text="Readout [ms]:").pack(side="left", padx=(10, 4), pady=8)
+        self.entry_actid_readout = ctk.CTkEntry(pbox, width=62)
+        self.entry_actid_readout.insert(0, "4.5")
+        self.entry_actid_readout.pack(side="left", padx=4, pady=8)
+
+        ctk.CTkLabel(pbox, text="Bootstrap:").pack(side="left", padx=(10, 4), pady=8)
+        self.entry_actid_boot = ctk.CTkEntry(pbox, width=48)
+        self.entry_actid_boot.insert(0, "16")
+        self.entry_actid_boot.pack(side="left", padx=(4, 10), pady=8)
+
+        # Action buttons
+        abox = ctk.CTkFrame(tab, fg_color="transparent")
+        abox.grid(row=3, column=0, padx=14, pady=6, sticky="ew")
+
+        self.btn_actid_setup = ctk.CTkButton(
+            abox, text="🎯 Označit LED a terče (Setup)", command=self._actid_open_setup
+        )
+        self.btn_actid_setup.pack(side="left", padx=(0, 8))
+
+        self.btn_actid_run = ctk.CTkButton(
+            abox, text="🚀 Spustit ACTID analýzu", fg_color="#16a34a", hover_color="#15803d",
+            command=self._actid_start_analysis
+        )
+        self.btn_actid_run.pack(side="left", padx=8)
+
+        self.btn_actid_html = ctk.CTkButton(
+            abox, text="📊 Otevřít HTML zprávu", state="disabled", command=self._actid_open_html
+        )
+        self.btn_actid_html.pack(side="left", padx=8)
+
+        # Output log box
+        self.txt_actid_log = ctk.CTkTextbox(tab, font=ctk.CTkFont(family="Consolas", size=12))
+        self.txt_actid_log.grid(row=4, column=0, padx=14, pady=(4, 12), sticky="nsew")
+        self.txt_actid_log.insert(
+            "1.0",
+            "Připraveno. Vyberte video a soubor .actid, klikněte na 'Označit LED a terče (Setup)' "
+            "(uloží se do JSON vedle videa) a spusťte analýzu.\n"
+            "CLI ekvivalent:\n"
+            "  python tools/actid_video/actid_video.py VIDEO.MP4 RUN.actid --setup\n"
+        )
+
+    def _actid_use_queue_video(self):
+        if getattr(self, "selected_file", None):
+            self.entry_actid_video.delete(0, "end")
+            self.entry_actid_video.insert(0, str(self.selected_file))
+        elif getattr(self, "file_queue", None):
+            self.entry_actid_video.delete(0, "end")
+            self.entry_actid_video.insert(0, str(self.file_queue[0]))
+        else:
+            messagebox.showinfo("Prázdná fronta", "V levé frontě zatím není žádný video soubor.")
+
+    def _actid_pick_video(self):
+        p = filedialog.askopenfilename(
+            title="Vybrat video ACTID (24–100 fps)",
+            filetypes=[("Video soubory", "*.mp4 *.mov *.avi *.mkv *.m4v"), ("Všechny soubory", "*.*")],
+        )
+        if p:
+            self.entry_actid_video.delete(0, "end")
+            self.entry_actid_video.insert(0, p)
+
+    def _actid_pick_log(self):
+        p = filedialog.askopenfilename(
+            title="Vybrat záznam .actid",
+            filetypes=[("ACTID log", "*.actid *.txt *.log"), ("Všechny soubory", "*.*")],
+        )
+        if p:
+            self.entry_actid_log.delete(0, "end")
+            self.entry_actid_log.insert(0, p)
+
+    def _actid_import_pkg(self):
+        tools_dir = str(Path(__file__).resolve().parent / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        from actid_video.actid_video import (
+            default_setup_json_path,
+            format_confusion_matrix_text,
+            run_actid_video_pipeline,
+        )
+        from actid_video.actid_parser import parse_actid_file
+        from actid_video.gui import run_interactive_setup
+        from actid_video.target_tracker import SetupConfig
+        return (
+            default_setup_json_path,
+            format_confusion_matrix_text,
+            run_actid_video_pipeline,
+            parse_actid_file,
+            run_interactive_setup,
+            SetupConfig,
+        )
+
+    def _actid_open_setup(self):
+        video_p = self.entry_actid_video.get().strip()
+        if not video_p or not os.path.isfile(video_p):
+            messagebox.showwarning("Chybí video", "Nejprve vyberte platný video soubor.")
+            return
+        try:
+            default_setup_json_path, _, _, parse_actid_file, run_interactive_setup, SetupConfig = self._actid_import_pkg()
+        except Exception as exc:
+            messagebox.showerror(
+                "Chybí knihovny pro actid_video",
+                f"Nepodařilo se načíst actid_video ({exc}).\n"
+                "Nainstalujte prosím závislosti:\n  pip install -r tools/actid_video/requirements.txt",
+            )
+            return
+
+        out_dir = self.entry_out_dir.get().strip() or str(Path(video_p).parent)
+        setup_path = default_setup_json_path(video_p, out_dir)
+        existing = SetupConfig.load(setup_path) if setup_path.is_file() else None
+        axis = "X"
+        log_p = self.entry_actid_log.get().strip()
+        if log_p and os.path.isfile(log_p):
+            try:
+                axis = parse_actid_file(log_p).axis
+            except Exception:
+                pass
+
+        setup = run_interactive_setup(video_p, existing_setup=existing, axis=axis)
+        if setup is not None:
+            setup.save(setup_path)
+            self.txt_actid_log.insert("end", f"\n✅ Setup uložen: {setup_path}\n")
+            self.txt_actid_log.see("end")
+
+    def _actid_start_analysis(self):
+        if self._actid_running:
+            return
+        video_p = self.entry_actid_video.get().strip()
+        log_p = self.entry_actid_log.get().strip()
+        if not video_p or not os.path.isfile(video_p):
+            messagebox.showwarning("Chybí video", "Vyberte platný video soubor.")
+            return
+        if not log_p or not os.path.isfile(log_p):
+            messagebox.showwarning("Chybí .actid log", "Vyberte platný soubor .actid.")
+            return
+        try:
+            default_setup_json_path, fmt_cm, run_pipe, _, _, SetupConfig = self._actid_import_pkg()
+        except Exception as exc:
+            messagebox.showerror(
+                "Chybí knihovny pro actid_video",
+                f"Nepodařilo se načíst actid_video ({exc}).\n"
+                "Nainstalujte prosím: pip install -r tools/actid_video/requirements.txt",
+            )
+            return
+
+        out_dir = self.entry_out_dir.get().strip() or str(Path(video_p).parent)
+        setup_path = default_setup_json_path(video_p, out_dir)
+        if not setup_path.is_file():
+            messagebox.showwarning(
+                "Chybí setup terčů",
+                "Nejprve klikněte na 'Označit LED a terče (Setup)', aby program znal polohu LED a terčů.",
+            )
+            return
+
+        setup = SetupConfig.load(setup_path)
+        mount_val = self.combo_actid_mount.get()
+        mount_arg = None if mount_val == "auto" else mount_val
+        angle_arg = self.combo_actid_angle.get()
+        try:
+            readout_ms = float(self.entry_actid_readout.get().strip().replace(",", "."))
+        except ValueError:
+            readout_ms = setup.t_readout_ms
+        try:
+            n_boot = max(0, int(self.entry_actid_boot.get().strip()))
+        except ValueError:
+            n_boot = 16
+
+        self._actid_running = True
+        self.btn_actid_run.configure(state="disabled")
+        self.btn_actid_html.configure(state="disabled")
+        self.txt_actid_log.delete("1.0", "end")
+        self.txt_actid_log.insert("1.0", f"Spouštím ACTID analýzu:\n  Video: {video_p}\n  Log  : {log_p}\n\n")
+
+        def _worker():
+            try:
+                def _cb(msg: str, frac: float):
+                    self.after(0, lambda m=msg, f=frac: (
+                        self.lbl_status.configure(text=f"🚀 ACTID ({int(f * 100)} %): {m}"),
+                        self.progress_bar.set(f) if hasattr(self, "progress_bar") else None,
+                    ))
+
+                res = run_pipe(
+                    video_path=video_p,
+                    actid_path=log_p,
+                    setup=setup,
+                    out_dir=out_dir,
+                    t_readout_ms=readout_ms,
+                    mount=mount_arg,
+                    angle_source=angle_arg,
+                    n_bootstrap=n_boot,
+                    progress_callback=_cb,
+                )
+                clock = res["clock"]
+                model = res["model"]
+                bp = model.best_params
+                outputs = res["outputs"]
+                summary = (
+                    f"\n=== HOTOVO za {res['elapsed_s']:.1f} s ===\n"
+                    f"Skutečné FPS: {clock.fps_true:.3f} fps (kontejner {clock.fps_container:.2f} fps, drift {clock.clock_drift_ppm:+.1f} ppm)\n"
+                    f"Hodiny: ±{clock.a_uncertainty_ms:.3f} ms | P95 překročení: {clock.p95_interval_violation_ms:.3f} ms | Hran: {clock.n_inliers}/{len(clock.matched_edges)}\n"
+                    f"Klasifikace LED: {clock.classification_accuracy * 100:.2f} %\n"
+                    f"Matice záměn LED:\n{fmt_cm(clock.confusion_matrix)}\n\n"
+                    f"Vybraný model: {model.selected_name} (R² = {model.models[model.selected_name].full_r2:.4f})\n"
+                    f"  tau = {bp.tau_s * 1e3:.2f} ms | wn = {bp.wn_rads:.1f} rad/s | zeta = {bp.zeta:.3f}\n"
+                    f"  Vmax = {bp.vmax:.2f} | Amax = {bp.amax:.1f} | backlash = {bp.backlash:.4f} | gain = {bp.gain:.4f}\n\n"
+                    f"JSON : {outputs['json']}\n"
+                    f"CSV  : {outputs['csv']}\n"
+                    f"HTML : {outputs['html']}\n"
+                )
+                self._actid_last_html = outputs["html"]
+
+                def _done_ui():
+                    self.txt_actid_log.insert("end", summary)
+                    self.txt_actid_log.see("end")
+                    self.btn_actid_html.configure(state="normal")
+                    self.btn_actid_run.configure(state="normal")
+                    self._actid_running = False
+                    self.lbl_status.configure(text=f"✅ ACTID analýza hotova: {outputs['html'].name}")
+
+                self.after(0, _done_ui)
+            except Exception as exc:
+                import traceback
+                tb = traceback.format_exc()
+
+                def _err_ui():
+                    self.txt_actid_log.insert("end", f"\n❌ CHYBA:\n{exc}\n\n{tb}\n")
+                    self.txt_actid_log.see("end")
+                    self.btn_actid_run.configure(state="normal")
+                    self._actid_running = False
+                    self.lbl_status.configure(text=f"❌ ACTID analýza selhala: {exc}")
+
+                self.after(0, _err_ui)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _actid_open_html(self):
+        if self._actid_last_html and self._actid_last_html.is_file():
+            import webbrowser
+            webbrowser.open(self._actid_last_html.resolve().as_uri())
 
 
 if __name__ == "__main__":
