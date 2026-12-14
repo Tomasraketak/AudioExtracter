@@ -162,6 +162,8 @@ python tools/actid_video/actid_video.py VIDEO.MP4 RUN.actid --setup
 
 ## 🗂️ Struktura projektu
 * `app.py` – Hlavní GUI aplikace (CustomTkinter + Drag & Drop + trvalé ukládání nastavení a presetů, včetně záložky **🚀 TVC / ACTID Analýza**).
+* `voltino_theme.py` – Vzhled podle design systemu **VoltinoLabs**: barevné tokeny (tmavý podklad `#161826`, jantarový akcent `#f5a51c` jen jako linka a záře), typografie Inter, obrysová primární tlačítka a globální CustomTkinter téma. V komponentách se nepíší hex barvy – používají se konstanty `vl.*`, `vl.button(...)`, `vl.card(...)`, `vl.font(...)`.
+* `fonts/` – Přibalený font Inter (Regular / Medium / SemiBold, licence SIL OFL 1.1 v `fonts/OFL.txt`); načítá se za běhu bez instalace do systému.
 * `tools/actid_video/` – Samostatný i integrovaný analyzátor videa ACTID (`actid_video.py`, `actid_parser.py`, `plan_loader.py`, `led_sync.py`, `target_tracker.py`, `signal_analysis.py`, `model_fit.py`, `report.py`, `gui.py`, `synthetic.py`, `requirements.txt`).
 * `docs/ACTID_VIDEO_MANUAL_CS.md` – Český návod (kap. 18.4) k vyhodnocení videa ACTID.
 * `vision_engine.py` – Lokální Vision AI jádro pro `CapRL-Video-4B` a `Qwen3-VL` (přímý PyTorch/Transformers GPU backend i OpenAI Vision API server, FFmpeg extrakce snímků & detekce střihů, normalizace timestampů, multimodální spojení s audiem a exporty `.JSON` / `.MD` / `.SRT` / DaVinci `.EDL` + Master Index složky).
