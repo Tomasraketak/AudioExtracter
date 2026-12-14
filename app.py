@@ -9,6 +9,8 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, colorchooser
 import customtkinter as ctk
 
+import voltino_theme as vl
+
 try:
     from tkinterdnd2 import TkinterDnD, DND_FILES
     HAS_DND = True
@@ -72,9 +74,18 @@ from vision_engine import (
     format_tc_mmss,
 )
 
-# Nastavení vzhledu
-ctk.set_appearance_mode("Dark")
-ctk.set_default_color_theme("blue")
+# Nastavení vzhledu: VoltinoLabs design system (tmavé téma, jantarový akcent)
+vl.apply_theme()
+
+# Názvy záložek (používají se i pro programové přepínání)
+TAB_AUDIO = "Audio"
+TAB_VIDEO = "Video"
+TAB_YT = "YouTube"
+TAB_REELS = "Reels titulky"
+TAB_VISION = "Vizuální log"
+TAB_AI = "AI přepis"
+TAB_ACTID = "TVC / ACTID"
+TAB_HELP = "Návod"
 
 # Oddělení procesu od výchozí ikony pythonw.exe na hlavním panelu Windows (Taskbar)
 if os.name == "nt":
@@ -143,8 +154,8 @@ KARAOKE_MODE_OPTIONS = [
 ]
 
 VISION_BACKEND_OPTIONS = [
-    "🤗 Lokální GPU (PyTorch / HuggingFace — CapRL-Video-4B & Qwen3-VL)",
-    "🖥️ Lokální API Server (Bionic Studio / LM Studio / Ollama / vLLM)",
+    "Lokální GPU (PyTorch / HuggingFace — CapRL-Video-4B & Qwen3-VL)",
+    "Lokální API Server (Bionic Studio / LM Studio / Ollama / vLLM)",
 ]
 
 VISION_SOURCE_OPTIONS = [
@@ -154,9 +165,9 @@ VISION_SOURCE_OPTIONS = [
 ]
 
 VISION_PROMPT_MODE_OPTIONS = [
-    "🎬 AI Video Editing Log (Detailní záběry, kamera, objekty, OCR)",
-    "🔬 CapRL-Video-4B Oficiální Dense Prompt (Max. přesnost času)",
-    "⚡ Rychlý B-roll Index (Kompaktní třídění velkých složek)",
+    "AI Video Editing Log (Detailní záběry, kamera, objekty, OCR)",
+    "CapRL-Video-4B Oficiální Dense Prompt (Max. přesnost času)",
+    "Rychlý B-roll Index (Kompaktní třídění velkých složek)",
 ]
 
 
@@ -173,6 +184,7 @@ def _karaoke_label_to_mode(label: str) -> str:
 class BaseWindow(ctk.CTk, TkinterDnD.DnDWrapper if HAS_DND else object):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        vl.load_fonts()
         if HAS_DND:
             try:
                 self.TkdndVersion = TkinterDnD._require(self)
@@ -238,7 +250,7 @@ class BionicMediaStudioApp(BaseWindow):
         _log_app_error(details)
         try:
             if self.is_busy:
-                self._set_busy(False, f"❌ Neočekávaná chyba: {val}")
+                self._set_busy(False, f"Neočekávaná chyba: {val}")
         except Exception:
             pass
         try:
@@ -260,8 +272,8 @@ class BionicMediaStudioApp(BaseWindow):
     def _refresh_hardware_badge_bg(self):
         hw = get_hardware_summary()
         self.nvenc_available = bool(hw.get("nvenc_available"))
-        badge = hw.get("badge_text", "⚡ Lokální akcelerace připravena")
-        self.after(0, lambda b=badge: self.lbl_hw_badge.configure(text=b))
+        badge = hw.get("badge_text", "Lokální akcelerace připravena")
+        self.after(0, lambda b=badge: self.lbl_hw_badge.configure(text=vl.strip_emoji(b)))
 
     def _apply_app_icon(self):
         """Nastaví vlastní ikonu aplikace do titulkového pruhu i na hlavní panel Windows (Taskbar)."""
@@ -468,39 +480,54 @@ class BionicMediaStudioApp(BaseWindow):
         self.grid_rowconfigure(1, weight=1)
 
         # ==================== HORNÍ HLAVIČKA ====================
-        header = ctk.CTkFrame(self, height=64, corner_radius=0, fg_color=("#e2e8f0", "#111827"))
+        header = ctk.CTkFrame(self, height=64, corner_radius=0, fg_color=vl.BG_RAISED)
         header.grid(row=0, column=0, columnspan=2, sticky="ew")
         header.grid_columnconfigure(1, weight=1)
 
+        # Spodní vlasová linka hlavičky (color-line)
+        ctk.CTkFrame(header, height=1, corner_radius=0, fg_color=vl.LINE).grid(
+            row=2, column=0, columnspan=3, sticky="ew"
+        )
+
+        brand = ctk.CTkFrame(header, fg_color="transparent")
+        brand.grid(row=0, column=0, padx=24, pady=(14, 0), sticky="w")
+        ctk.CTkLabel(brand, text="Voltino", font=vl.font("ui"), text_color=vl.TEXT).pack(side="left")
+        ctk.CTkLabel(brand, text="Labs", font=vl.font("ui"), text_color=vl.ACCENT).pack(side="left")
+        ctk.CTkLabel(
+            brand,
+            text="  ·  " + vl.kicker("Media & Audio Studio"),
+            font=vl.font("kicker"),
+            text_color=vl.ACCENT_SOFT,
+        ).pack(side="left")
+
         title_lbl = ctk.CTkLabel(
             header,
-            text="🎬 Bionic Media & Audio Studio",
-            font=ctk.CTkFont(size=22, weight="bold"),
+            text="Bionic Media & Audio Studio",
+            font=vl.font("app-title"),
+            text_color=vl.TEXT,
         )
-        title_lbl.grid(row=0, column=0, padx=20, pady=(10, 2), sticky="w")
+        title_lbl.grid(row=1, column=0, padx=24, pady=(0, 14), sticky="w")
 
         sub_lbl = ctk.CTkLabel(
             header,
-            text="Audio/Video Suite • Reels ProRes Alpha • Whisper Turbo + Gemma 4 • 👁️ Vizuální AI Log (CapRL-Video-4B & Qwen3-VL)",
-            font=ctk.CTkFont(size=12),
-            text_color=("gray30", "gray70"),
+            text="Audio a video · Reels ProRes Alpha · Whisper Turbo + Gemma 4 · Vizuální AI log (CapRL-Video-4B, Qwen3-VL)",
+            font=vl.font("small"),
+            text_color=vl.MUTED,
         )
-        sub_lbl.grid(row=1, column=0, padx=20, pady=(0, 10), sticky="w")
+        sub_lbl.grid(row=1, column=1, padx=(14, 0), pady=(4, 14), sticky="w")
 
         self.lbl_hw_badge = ctk.CTkLabel(
             header,
-            text="🔄 Detekuji GPU / NVENC...",
-            font=ctk.CTkFont(size=12, weight="bold"),
-            fg_color=("#dbeafe", "#1e3a8a"),
-            text_color=("#1e40af", "#93c5fd"),
-            corner_radius=8,
+            text="Detekuji GPU / NVENC…",
+            font=vl.font("small-strong"),
+            **vl.badge("accent"),
             padx=12,
             pady=6,
         )
-        self.lbl_hw_badge.grid(row=0, column=2, rowspan=2, padx=20, pady=12, sticky="e")
+        self.lbl_hw_badge.grid(row=0, column=2, rowspan=2, padx=24, pady=(14, 12), sticky="e")
 
         # ==================== LEVÝ PANEL (SOUBORY & DRAG AND DROP) ====================
-        left_panel = ctk.CTkFrame(self, width=340, corner_radius=12)
+        left_panel = ctk.CTkFrame(self, width=340, **vl.card("raised"))
         left_panel.grid(row=1, column=0, padx=(16, 8), pady=12, sticky="nsew")
         left_panel.grid_rowconfigure(2, weight=1)
         left_panel.grid_columnconfigure(0, weight=1)
@@ -509,10 +536,10 @@ class BionicMediaStudioApp(BaseWindow):
         self.drop_frame = ctk.CTkFrame(
             left_panel,
             height=115,
-            corner_radius=10,
-            border_width=2,
-            border_color=("#3b82f6", "#2563eb"),
-            fg_color=("#eff6ff", "#172554"),
+            corner_radius=vl.RADIUS_MD,
+            border_width=1,
+            border_color=vl.blend(vl.ACCENT, vl.SURFACE, 0.45),
+            fg_color=vl.SURFACE,
         )
         self.drop_frame.grid(row=0, column=0, padx=12, pady=(12, 8), sticky="ew")
         self.drop_frame.grid_propagate(False)
@@ -520,8 +547,9 @@ class BionicMediaStudioApp(BaseWindow):
 
         drop_title = ctk.CTkLabel(
             self.drop_frame,
-            text="📥 Přetáhněte videa nebo audia sem\n(MP4, MOV, MKV, AAC, MP3, WAV, FLAC...)",
-            font=ctk.CTkFont(size=13, weight="bold"),
+            text="Přetáhněte soubory sem\nMP4, MOV, MKV · AAC, MP3, WAV, FLAC",
+            font=vl.font("ui"),
+            text_color=vl.TEXT,
             justify="center",
         )
         drop_title.grid(row=0, column=0, padx=10, pady=(14, 6))
@@ -531,8 +559,9 @@ class BionicMediaStudioApp(BaseWindow):
 
         self.btn_add_files = ctk.CTkButton(
             btn_row,
-            text="➕ Vybrat soubory",
+            text="Vybrat soubory",
             width=135,
+            **vl.button("primary"),
             height=30,
             command=self._on_add_files,
         )
@@ -540,11 +569,10 @@ class BionicMediaStudioApp(BaseWindow):
 
         self.btn_clear_files = ctk.CTkButton(
             btn_row,
-            text="🗑️ Vyčistit seznam",
+            text="Vyčistit seznam",
             width=125,
             height=30,
-            fg_color=("gray70", "gray30"),
-            hover_color=("gray60", "gray40"),
+            **vl.button("secondary"),
             command=self._on_clear_files,
         )
         self.btn_clear_files.pack(side="left", padx=4)
@@ -552,24 +580,27 @@ class BionicMediaStudioApp(BaseWindow):
         # Nadpis seznamu
         self.lbl_queue_count = ctk.CTkLabel(
             left_panel,
-            text="Fronta souborů (0):",
-            font=ctk.CTkFont(size=13, weight="bold"),
+            text=vl.kicker("Fronta souborů · 0"),
+            font=vl.font("kicker"),
+            text_color=vl.ACCENT_SOFT,
             anchor="w",
         )
         self.lbl_queue_count.grid(row=1, column=0, padx=14, pady=(4, 2), sticky="ew")
 
         # Scrollovací seznam souborů
-        self.file_list_frame = ctk.CTkScrollableFrame(left_panel, corner_radius=8)
+        self.file_list_frame = ctk.CTkScrollableFrame(
+            left_panel, corner_radius=vl.RADIUS_MD, fg_color=vl.BG, border_width=1, border_color=vl.LINE
+        )
         self.file_list_frame.grid(row=2, column=0, padx=12, pady=4, sticky="nsew")
         self.file_list_frame.grid_columnconfigure(0, weight=1)
 
         # Detail vybraného souboru
-        self.info_box = ctk.CTkFrame(left_panel, corner_radius=8, fg_color=("#f1f5f9", "#1e293b"))
+        self.info_box = ctk.CTkFrame(left_panel, **vl.card())
         self.info_box.grid(row=3, column=0, padx=12, pady=(6, 8), sticky="ew")
         self.lbl_file_info = ctk.CTkLabel(
             self.info_box,
             text="Žádný soubor není vybrán.\nPřidejte video nebo audio výše.",
-            font=ctk.CTkFont(size=11),
+            font=vl.font("small"),
             justify="left",
             anchor="w",
             wraplength=295,
@@ -583,12 +614,13 @@ class BionicMediaStudioApp(BaseWindow):
 
         ctk.CTkLabel(
             out_frame,
-            text="📁 Výstupní složka (prázdné = vedle originálu):",
-            font=ctk.CTkFont(size=11, weight="bold"),
+            text=vl.kicker("Výstupní složka"),
+            font=vl.font("kicker"),
+            text_color=vl.ACCENT_SOFT,
             anchor="w",
         ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 4))
 
-        self.entry_out_dir = ctk.CTkEntry(out_frame, placeholder_text="Stejná složka jako zdrojový soubor")
+        self.entry_out_dir = ctk.CTkEntry(out_frame, placeholder_text="Prázdné = vedle zdrojového souboru")
         self.entry_out_dir.grid(row=1, column=0, sticky="ew", padx=(0, 4))
         if self.output_dir:
             self.entry_out_dir.insert(0, self.output_dir)
@@ -598,25 +630,35 @@ class BionicMediaStudioApp(BaseWindow):
 
         btn_open_dir = ctk.CTkButton(
             out_frame,
-            text="📂",
-            width=34,
-            fg_color=("gray70", "gray30"),
+            text="Otevřít",
+            width=64,
+            **vl.button("secondary", on=vl.BG_RAISED),
             command=self._on_open_output_dir,
         )
         btn_open_dir.grid(row=1, column=2)
 
         # ==================== PRAVÝ PANEL (ZÁLOŽKY) ====================
-        self.tabview = ctk.CTkTabview(self, corner_radius=12)
+        self.tabview = ctk.CTkTabview(
+            self,
+            **vl.card("raised"),
+            segmented_button_fg_color=vl.BG,
+            segmented_button_selected_color=vl.ACCENT_TINT_STRONG,
+            segmented_button_selected_hover_color=vl.blend(vl.ACCENT, vl.BG_RAISED, 0.26),
+            segmented_button_unselected_color=vl.BG,
+            segmented_button_unselected_hover_color=vl.SURFACE,
+            text_color=vl.TEXT,
+        )
+        self.tabview._segmented_button.configure(font=vl.font("ui"), height=34)
         self.tabview.grid(row=1, column=1, padx=(8, 16), pady=12, sticky="nsew")
 
-        self.tab_audio = self.tabview.add("🎵 Extrakce & Konverze Audia")
-        self.tab_video = self.tabview.add("🎬 Konverze Videa (MP4 ⇄ MOV)")
-        self.tab_yt = self.tabview.add("📥 YouTube Stahovač (MP4 / MOV)")
-        self.tab_reels = self.tabview.add("🔥 Reels Titulky & Overlay (DaVinci)")
-        self.tab_vision = self.tabview.add("👁️ Vizuální Log (AI Editing)")
-        self.tab_ai = self.tabview.add("🤖 AI Přepis & Bionic Studio")
-        self.tab_actid = self.tabview.add("🚀 TVC / ACTID Analýza")
-        self.tab_help = self.tabview.add("📖 Návod & Nastavení")
+        self.tab_audio = self.tabview.add(TAB_AUDIO)
+        self.tab_video = self.tabview.add(TAB_VIDEO)
+        self.tab_yt = self.tabview.add(TAB_YT)
+        self.tab_reels = self.tabview.add(TAB_REELS)
+        self.tab_vision = self.tabview.add(TAB_VISION)
+        self.tab_ai = self.tabview.add(TAB_AI)
+        self.tab_actid = self.tabview.add(TAB_ACTID)
+        self.tab_help = self.tabview.add(TAB_HELP)
 
         self._build_tab_audio()
         self._build_tab_video()
@@ -628,28 +670,31 @@ class BionicMediaStudioApp(BaseWindow):
         self._build_tab_help()
 
         # ==================== SPODNÍ STAVOVÝ ŘÁDEK & PROGRESS ====================
-        bottom_bar = ctk.CTkFrame(self, height=58, corner_radius=0, fg_color=("#e2e8f0", "#0f172a"))
+        bottom_bar = ctk.CTkFrame(self, height=58, corner_radius=0, fg_color=vl.BG_RAISED)
         bottom_bar.grid(row=2, column=0, columnspan=2, sticky="ew")
         bottom_bar.grid_columnconfigure(0, weight=1)
 
+        ctk.CTkFrame(bottom_bar, height=1, corner_radius=0, fg_color=vl.LINE).grid(
+            row=0, column=0, columnspan=2, sticky="new"
+        )
         self.lbl_status = ctk.CTkLabel(
             bottom_bar,
-            text="Připraveno. Přetáhněte soubory do levého panelu nebo klikněte na 'Vybrat soubory'.",
-            font=ctk.CTkFont(size=12),
+            text="Připraveno. Přetáhněte soubory do levého panelu nebo klikněte na Vybrat soubory.",
+            font=vl.font("small"),
+            text_color=vl.MUTED,
             anchor="w",
         )
         self.lbl_status.grid(row=0, column=0, padx=20, pady=(8, 2), sticky="ew")
 
-        self.progress_bar = ctk.CTkProgressBar(bottom_bar, height=12)
+        self.progress_bar = ctk.CTkProgressBar(bottom_bar, height=4)
         self.progress_bar.grid(row=1, column=0, padx=20, pady=(2, 10), sticky="ew")
         self.progress_bar.set(0.0)
 
         self.btn_cancel = ctk.CTkButton(
             bottom_bar,
-            text="⏹ Zrušit úlohu",
+            text="Zrušit úlohu",
             width=120,
-            fg_color="#dc2626",
-            hover_color="#b91c1c",
+            **vl.button("danger", on=vl.BG_RAISED),
             state="disabled",
             command=self._on_cancel_task,
         )
@@ -663,15 +708,15 @@ class BionicMediaStudioApp(BaseWindow):
         tab.grid_columnconfigure(0, weight=1)
         tab.grid_columnconfigure(1, weight=1)
 
-        intro = ctk.CTkFrame(tab, corner_radius=10, fg_color=("#eff6ff", "#1e293b"))
+        intro = ctk.CTkFrame(tab, **vl.card("note"))
         intro.grid(row=0, column=0, columnspan=2, padx=14, pady=(10, 14), sticky="ew")
         ctk.CTkLabel(
             intro,
             text=(
-                "💡 Zde můžete extrahovat zvuk z jakéhokoliv videa (MP4, MOV, MKV, AVI, WEBM) nebo "
+                "Zde můžete extrahovat zvuk z jakéhokoliv videa (MP4, MOV, MKV, AVI, WEBM) nebo "
                 "vzájemně převádět audio formáty mezi sebou (např. AAC ⇄ MP3 ⇄ WAV ⇄ FLAC ⇄ M4A ⇄ OGG)."
             ),
-            font=ctk.CTkFont(size=12),
+            font=vl.font("body"),
             wraplength=720,
             justify="left",
         ).pack(padx=14, pady=10, anchor="w")
@@ -681,7 +726,7 @@ class BionicMediaStudioApp(BaseWindow):
         col1.grid(row=1, column=0, padx=(14, 7), pady=6, sticky="nsew")
         col1.grid_columnconfigure(0, weight=1)
 
-        ctk.CTkLabel(col1, text="1. Cílový audio formát:", font=ctk.CTkFont(size=14, weight="bold")).pack(
+        ctk.CTkLabel(col1, text="1. Cílový audio formát:", font=vl.font("card-title")).pack(
             padx=16, pady=(16, 6), anchor="w"
         )
         self.combo_audio_fmt = ctk.CTkOptionMenu(
@@ -700,7 +745,7 @@ class BionicMediaStudioApp(BaseWindow):
         )
         self.combo_audio_fmt.pack(padx=16, pady=(0, 14), fill="x")
 
-        ctk.CTkLabel(col1, text="2. Kvalita / Bitrate:", font=ctk.CTkFont(size=14, weight="bold")).pack(
+        ctk.CTkLabel(col1, text="2. Kvalita / Bitrate:", font=vl.font("card-title")).pack(
             padx=16, pady=(4, 6), anchor="w"
         )
         self.combo_audio_bitrate = ctk.CTkOptionMenu(
@@ -723,7 +768,7 @@ class BionicMediaStudioApp(BaseWindow):
         col2.grid(row=1, column=1, padx=(7, 14), pady=6, sticky="nsew")
         col2.grid_columnconfigure(0, weight=1)
 
-        ctk.CTkLabel(col2, text="3. Vzorkovací frekvence (Sample Rate):", font=ctk.CTkFont(size=14, weight="bold")).pack(
+        ctk.CTkLabel(col2, text="3. Vzorkovací frekvence (Sample Rate):", font=vl.font("card-title")).pack(
             padx=16, pady=(16, 6), anchor="w"
         )
         self.combo_audio_sr = ctk.CTkOptionMenu(
@@ -733,7 +778,7 @@ class BionicMediaStudioApp(BaseWindow):
         )
         self.combo_audio_sr.pack(padx=16, pady=(0, 14), fill="x")
 
-        ctk.CTkLabel(col2, text="4. Zvukové kanály:", font=ctk.CTkFont(size=14, weight="bold")).pack(
+        ctk.CTkLabel(col2, text="4. Zvukové kanály:", font=vl.font("card-title")).pack(
             padx=16, pady=(4, 6), anchor="w"
         )
         self.combo_audio_ch = ctk.CTkOptionMenu(
@@ -746,7 +791,7 @@ class BionicMediaStudioApp(BaseWindow):
         self.chk_audio_norm = ctk.CTkCheckBox(
             col2,
             text="Vyrovnat hlasitost (EBU R128 Loudness Normalization)",
-            font=ctk.CTkFont(size=12),
+            font=vl.font("body"),
         )
         self.chk_audio_norm.pack(padx=16, pady=(6, 16), anchor="w")
 
@@ -757,11 +802,10 @@ class BionicMediaStudioApp(BaseWindow):
 
         self.btn_run_audio = ctk.CTkButton(
             act_frame,
-            text="🎵 Extrahovat / Převést Audio (všechny soubory ve frontě)",
+            text="Extrahovat / Převést Audio (všechny soubory ve frontě)",
             height=50,
-            font=ctk.CTkFont(size=16, weight="bold"),
-            fg_color="#2563eb",
-            hover_color="#1d4ed8",
+            font=vl.font("ui-lg"),
+            **vl.button("primary"),
             command=self._start_audio_conversion,
         )
         self.btn_run_audio.grid(row=0, column=0, sticky="ew")
@@ -781,16 +825,16 @@ class BionicMediaStudioApp(BaseWindow):
         tab.grid_columnconfigure(0, weight=1)
         tab.grid_columnconfigure(1, weight=1)
 
-        intro = ctk.CTkFrame(tab, corner_radius=10, fg_color=("#eff6ff", "#1e293b"))
+        intro = ctk.CTkFrame(tab, **vl.card("note"))
         intro.grid(row=0, column=0, columnspan=2, padx=14, pady=(10, 14), sticky="ew")
         ctk.CTkLabel(
             intro,
             text=(
-                "🎬 Převádějte video soubory mezi formáty MP4, MOV, MKV, WEBM a AVI.\n"
+                "Převádějte video soubory mezi formáty MP4, MOV, MKV, WEBM a AVI.\n"
                 "• Režim 'Stream Copy' změní kontejner (např. MOV ⇄ MP4) během 1 sekundy bez jakékoliv ztráty kvality.\n"
                 "• Režim 'NVIDIA NVENC' využije hardwarový enkodér vaší RTX 5060 Ti pro ultra-rychlou rekompresi."
             ),
-            font=ctk.CTkFont(size=12),
+            font=vl.font("body"),
             wraplength=720,
             justify="left",
         ).pack(padx=14, pady=10, anchor="w")
@@ -799,7 +843,7 @@ class BionicMediaStudioApp(BaseWindow):
         col1.grid(row=1, column=0, padx=(14, 7), pady=6, sticky="nsew")
         col1.grid_columnconfigure(0, weight=1)
 
-        ctk.CTkLabel(col1, text="1. Cílový video formát:", font=ctk.CTkFont(size=14, weight="bold")).pack(
+        ctk.CTkLabel(col1, text="1. Cílový video formát:", font=vl.font("card-title")).pack(
             padx=16, pady=(16, 6), anchor="w"
         )
         self.combo_video_fmt = ctk.CTkOptionMenu(
@@ -815,7 +859,7 @@ class BionicMediaStudioApp(BaseWindow):
         )
         self.combo_video_fmt.pack(padx=16, pady=(0, 14), fill="x")
 
-        ctk.CTkLabel(col1, text="2. Režim enkódování / Akcelerace:", font=ctk.CTkFont(size=14, weight="bold")).pack(
+        ctk.CTkLabel(col1, text="2. Režim enkódování / Akcelerace:", font=vl.font("card-title")).pack(
             padx=16, pady=(4, 6), anchor="w"
         )
         enc_modes = [
@@ -831,7 +875,7 @@ class BionicMediaStudioApp(BaseWindow):
         col2.grid(row=1, column=1, padx=(7, 14), pady=6, sticky="nsew")
         col2.grid_columnconfigure(0, weight=1)
 
-        ctk.CTkLabel(col2, text="3. Kvalita obrazu (při rekompresi):", font=ctk.CTkFont(size=14, weight="bold")).pack(
+        ctk.CTkLabel(col2, text="3. Kvalita obrazu (při rekompresi):", font=vl.font("card-title")).pack(
             padx=16, pady=(16, 6), anchor="w"
         )
         self.combo_video_quality = ctk.CTkOptionMenu(
@@ -847,7 +891,7 @@ class BionicMediaStudioApp(BaseWindow):
         self.combo_video_quality.set("Vysoká kvalita (CRF 19 / CQ 19)")
         self.combo_video_quality.pack(padx=16, pady=(0, 14), fill="x")
 
-        ctk.CTkLabel(col2, text="4. Změna rozlišení:", font=ctk.CTkFont(size=14, weight="bold")).pack(
+        ctk.CTkLabel(col2, text="4. Změna rozlišení:", font=vl.font("card-title")).pack(
             padx=16, pady=(4, 6), anchor="w"
         )
         self.combo_video_res = ctk.CTkOptionMenu(
@@ -863,11 +907,10 @@ class BionicMediaStudioApp(BaseWindow):
 
         self.btn_run_video = ctk.CTkButton(
             act_frame,
-            text="🎬 Převést Video soubory (MP4 ⇄ MOV / MKV / WEBM / AVI)",
+            text="Převést Video soubory (MP4 ⇄ MOV / MKV / WEBM / AVI)",
             height=50,
-            font=ctk.CTkFont(size=16, weight="bold"),
-            fg_color="#059669",
-            hover_color="#047857",
+            font=vl.font("ui-lg"),
+            **vl.button("primary"),
             command=self._start_video_conversion,
         )
         self.btn_run_video.grid(row=0, column=0, sticky="ew")
@@ -880,15 +923,15 @@ class BionicMediaStudioApp(BaseWindow):
         tab.grid_columnconfigure(0, weight=1)
         tab.grid_columnconfigure(1, weight=1)
 
-        intro = ctk.CTkFrame(tab, corner_radius=10, fg_color=("#eff6ff", "#1e293b"))
+        intro = ctk.CTkFrame(tab, **vl.card("note"))
         intro.grid(row=0, column=0, columnspan=2, padx=14, pady=(10, 12), sticky="ew")
         ctk.CTkLabel(
             intro,
             text=(
-                "📥 Stahujte videa nebo samotný zvuk přímo z YouTube podle odkazu do formátů MP4, MOV, MKV, MP3, AAC nebo WAV.\n"
+                "Stahujte videa nebo samotný zvuk přímo z YouTube podle odkazu do formátů MP4, MOV, MKV, MP3, AAC nebo WAV.\n"
                 "• Po stažení se soubor automaticky přidá do levé fronty, takže z něj můžete hned udělat AI přepis nebo konverzi!"
             ),
-            font=ctk.CTkFont(size=12),
+            font=vl.font("body"),
             wraplength=720,
             justify="left",
         ).pack(padx=14, pady=10, anchor="w")
@@ -900,32 +943,31 @@ class BionicMediaStudioApp(BaseWindow):
 
         ctk.CTkLabel(
             url_frame,
-            text="🔗 Odkaz na YouTube video (URL):",
-            font=ctk.CTkFont(size=14, weight="bold"),
+            text="Odkaz na YouTube video (URL):",
+            font=vl.font("card-title"),
         ).grid(row=0, column=0, columnspan=3, padx=16, pady=(14, 6), sticky="w")
 
         self.entry_yt_url = ctk.CTkEntry(
             url_frame,
             placeholder_text="https://www.youtube.com/watch?v=... nebo https://youtu.be/...",
             height=38,
-            font=ctk.CTkFont(size=13),
+            font=vl.font("body"),
         )
         self.entry_yt_url.grid(row=1, column=0, padx=(16, 6), pady=(0, 12), sticky="ew")
 
         btn_paste_yt = ctk.CTkButton(
             url_frame,
-            text="📋 Vložit ze schránky",
+            text="Vložit ze schránky",
             width=140,
             height=38,
-            fg_color=("gray70", "gray30"),
-            hover_color=("gray60", "gray40"),
+            **vl.button("secondary"),
             command=self._on_paste_yt_url,
         )
         btn_paste_yt.grid(row=1, column=1, padx=4, pady=(0, 12))
 
         self.btn_probe_yt = ctk.CTkButton(
             url_frame,
-            text="🔍 Načíst info o videu",
+            text="Načíst info o videu",
             width=155,
             height=38,
             command=self._on_probe_yt_url,
@@ -935,8 +977,8 @@ class BionicMediaStudioApp(BaseWindow):
         self.lbl_yt_info = ctk.CTkLabel(
             url_frame,
             text="Zadejte YouTube odkaz výše pro zobrazení názvu, délky a kanálu.",
-            font=ctk.CTkFont(size=12),
-            text_color=("gray30", "gray70"),
+            font=vl.font("body"),
+            text_color=vl.MUTED,
             anchor="w",
             justify="left",
         )
@@ -947,7 +989,7 @@ class BionicMediaStudioApp(BaseWindow):
         col1.grid(row=2, column=0, padx=(14, 7), pady=6, sticky="nsew")
         col1.grid_columnconfigure(0, weight=1)
 
-        ctk.CTkLabel(col1, text="1. Cílový formát stažení:", font=ctk.CTkFont(size=14, weight="bold")).pack(
+        ctk.CTkLabel(col1, text="1. Cílový formát stažení:", font=vl.font("card-title")).pack(
             padx=16, pady=(16, 6), anchor="w"
         )
         self.combo_yt_fmt = ctk.CTkOptionMenu(
@@ -968,7 +1010,7 @@ class BionicMediaStudioApp(BaseWindow):
         col2.grid(row=2, column=1, padx=(7, 14), pady=6, sticky="nsew")
         col2.grid_columnconfigure(0, weight=1)
 
-        ctk.CTkLabel(col2, text="2. Maximální rozlišení videa:", font=ctk.CTkFont(size=14, weight="bold")).pack(
+        ctk.CTkLabel(col2, text="2. Maximální rozlišení videa:", font=vl.font("card-title")).pack(
             padx=16, pady=(16, 6), anchor="w"
         )
         self.combo_yt_res = ctk.CTkOptionMenu(
@@ -991,7 +1033,7 @@ class BionicMediaStudioApp(BaseWindow):
         self.chk_yt_auto_queue = ctk.CTkCheckBox(
             opts_frame,
             text="Po stažení automaticky přidat soubor do levé fronty a vybrat jej (pro okamžitý AI přepis nebo úpravy)",
-            font=ctk.CTkFont(size=12),
+            font=vl.font("body"),
         )
         self.chk_yt_auto_queue.select()
         self.chk_yt_auto_queue.pack(anchor="w")
@@ -1003,11 +1045,10 @@ class BionicMediaStudioApp(BaseWindow):
 
         self.btn_run_yt = ctk.CTkButton(
             act_frame,
-            text="📥 Stáhnout z YouTube (MP4 / MOV / Audio)",
+            text="Stáhnout z YouTube (MP4 / MOV / Audio)",
             height=50,
-            font=ctk.CTkFont(size=16, weight="bold"),
-            fg_color="#dc2626",
-            hover_color="#b91c1c",
+            font=vl.font("ui-lg"),
+            **vl.button("primary"),
             command=self._start_youtube_download,
         )
         self.btn_run_yt.grid(row=0, column=0, sticky="ew")
@@ -1028,22 +1069,22 @@ class BionicMediaStudioApp(BaseWindow):
         left_col.grid_rowconfigure(3, weight=1)
 
         # 1. Časové omezení (Trim)
-        trim_frame = ctk.CTkFrame(left_col, corner_radius=8, fg_color=("#f1f5f9", "#1e293b"))
+        trim_frame = ctk.CTkFrame(left_col, **vl.card())
         trim_frame.grid(row=0, column=0, padx=10, pady=(8, 4), sticky="ew")
         trim_frame.grid_columnconfigure((1, 3, 5), weight=1)
 
         ctk.CTkLabel(
             trim_frame,
-            text="⏱️ Časový výřez videa (přesný na milisekundu — nepovinné):",
-            font=ctk.CTkFont(size=11, weight="bold"),
+            text="Časový výřez videa (přesný na milisekundu — nepovinné):",
+            font=vl.font("small-strong"),
         ).grid(row=0, column=0, columnspan=6, padx=10, pady=(6, 3), sticky="w")
 
-        ctk.CTkLabel(trim_frame, text="Od:", font=ctk.CTkFont(size=11)).grid(row=1, column=0, padx=(10, 4), pady=(0, 6), sticky="w")
+        ctk.CTkLabel(trim_frame, text="Od:", font=vl.font("small")).grid(row=1, column=0, padx=(10, 4), pady=(0, 6), sticky="w")
         self.entry_reels_start = ctk.CTkEntry(trim_frame, width=68, height=26, placeholder_text="00:00")
         self.entry_reels_start.insert(0, "00:00")
         self.entry_reels_start.grid(row=1, column=1, padx=2, pady=(0, 6), sticky="ew")
 
-        ctk.CTkLabel(trim_frame, text="Do:", font=ctk.CTkFont(size=11)).grid(row=1, column=2, padx=(8, 4), pady=(0, 6), sticky="w")
+        ctk.CTkLabel(trim_frame, text="Do:", font=vl.font("small")).grid(row=1, column=2, padx=(8, 4), pady=(0, 6), sticky="w")
         self.entry_reels_end = ctk.CTkEntry(trim_frame, width=68, height=26, placeholder_text="Konec")
         self.entry_reels_end.insert(0, "Konec")
         self.entry_reels_end.grid(row=1, column=3, padx=2, pady=(0, 6), sticky="ew")
@@ -1056,16 +1097,16 @@ class BionicMediaStudioApp(BaseWindow):
             ],
             height=26,
             width=175,
-            font=ctk.CTkFont(size=11),
+            font=vl.font("small"),
         )
         self.combo_reels_timeline_mode.grid(row=1, column=4, columnspan=2, padx=(8, 10), pady=(0, 6), sticky="ew")
 
         # 2. Nastavení AI Přepisu (Whisper Turbo) + Slovník + Kontextová oprava (Gemma 4 12B)
-        ai_cfg = ctk.CTkFrame(left_col, corner_radius=8, fg_color=("#f8fafc", "#1e293b"))
+        ai_cfg = ctk.CTkFrame(left_col, **vl.card())
         ai_cfg.grid(row=1, column=0, padx=10, pady=4, sticky="ew")
         ai_cfg.grid_columnconfigure(1, weight=1)
 
-        ctk.CTkLabel(ai_cfg, text="Slova na titulek:", font=ctk.CTkFont(size=11, weight="bold")).grid(
+        ctk.CTkLabel(ai_cfg, text="Slova na titulek:", font=vl.font("small-strong")).grid(
             row=0, column=0, padx=(10, 6), pady=(6, 3), sticky="w"
         )
         words_opts = [
@@ -1078,31 +1119,31 @@ class BionicMediaStudioApp(BaseWindow):
             ai_cfg,
             values=words_opts,
             height=26,
-            font=ctk.CTkFont(size=11),
+            font=vl.font("small"),
         )
         if self.settings.get("reels_words") in words_opts:
             self.combo_reels_words.set(self.settings["reels_words"])
         self.combo_reels_words.grid(row=0, column=1, padx=(0, 10), pady=(6, 3), sticky="ew")
 
-        ctk.CTkLabel(ai_cfg, text="Kontext / Téma:", font=ctk.CTkFont(size=11, weight="bold")).grid(
+        ctk.CTkLabel(ai_cfg, text="Kontext / Téma:", font=vl.font("small-strong")).grid(
             row=1, column=0, padx=(10, 6), pady=3, sticky="w"
         )
         self.entry_reels_hint = ctk.CTkEntry(
             ai_cfg,
             height=26,
             placeholder_text="Volitelné: Téma videa (navede Whisper i Gemmu 4 pro méně přeslechů)...",
-            font=ctk.CTkFont(size=11),
+            font=vl.font("small"),
         )
         self.entry_reels_hint.grid(row=1, column=1, padx=(0, 10), pady=3, sticky="ew")
 
-        ctk.CTkLabel(ai_cfg, text="Slovník / Opravy:", font=ctk.CTkFont(size=11, weight="bold")).grid(
+        ctk.CTkLabel(ai_cfg, text="Slovník / Opravy:", font=vl.font("small-strong")).grid(
             row=2, column=0, padx=(10, 6), pady=3, sticky="w"
         )
         self.entry_reels_glossary = ctk.CTkEntry(
             ai_cfg,
             height=26,
             placeholder_text="Pojmy nebo opravy: DaVinci Resolve, da vinči -> DaVinci, setap -> setup",
-            font=ctk.CTkFont(size=11),
+            font=vl.font("small"),
         )
         if self.settings.get("custom_glossary"):
             self.entry_reels_glossary.insert(0, self.settings["custom_glossary"])
@@ -1114,16 +1155,16 @@ class BionicMediaStudioApp(BaseWindow):
 
         self.chk_reels_use_gemma = ctk.CTkCheckBox(
             qual_row,
-            text="🧠 Oprava Gemma 4",
-            font=ctk.CTkFont(size=11, weight="bold"),
+            text="Oprava Gemma 4",
+            font=vl.font("small-strong"),
         )
         self.chk_reels_use_gemma.select()
         self.chk_reels_use_gemma.pack(side="left", padx=(0, 10))
 
         self.chk_reels_enhance = ctk.CTkCheckBox(
             qual_row,
-            text="🎙️ Čištění hlasu",
-            font=ctk.CTkFont(size=11),
+            text="Čištění hlasu",
+            font=vl.font("small"),
         )
         if self.settings.get("whisper_enhance_speech", True):
             self.chk_reels_enhance.select()
@@ -1131,8 +1172,8 @@ class BionicMediaStudioApp(BaseWindow):
 
         self.chk_reels_antihall = ctk.CTkCheckBox(
             qual_row,
-            text="🛡️ Anti-halucinace",
-            font=ctk.CTkFont(size=11),
+            text="Anti-halucinace",
+            font=vl.font("small"),
         )
         if self.settings.get("whisper_anti_hallucination", True):
             self.chk_reels_antihall.select()
@@ -1145,23 +1186,21 @@ class BionicMediaStudioApp(BaseWindow):
 
         self.btn_reels_transcribe = ctk.CTkButton(
             ai_btns,
-            text="🪄 1. Přepsat (Whisper Turbo) + Opravit (Gemma 4)",
+            text="1. Přepsat (Whisper Turbo) + Opravit (Gemma 4)",
             height=36,
-            font=ctk.CTkFont(size=13, weight="bold"),
-            fg_color="#7c3aed",
-            hover_color="#6d28d9",
+            font=vl.font("ui"),
+            **vl.button("primary"),
             command=self._start_reels_transcribe_and_correct,
         )
         self.btn_reels_transcribe.grid(row=0, column=0, padx=(0, 4), sticky="ew")
 
         self.btn_reels_recorrect = ctk.CTkButton(
             ai_btns,
-            text="🧠 Opravit v Gemma 4",
+            text="Opravit v Gemma 4",
             width=155,
             height=36,
-            font=ctk.CTkFont(size=12, weight="bold"),
-            fg_color="#0284c7",
-            hover_color="#0369a1",
+            font=vl.font("ui"),
+            **vl.button("secondary"),
             command=self._start_reels_gemma_only,
         )
         self.btn_reels_recorrect.grid(row=0, column=1)
@@ -1177,8 +1216,8 @@ class BionicMediaStudioApp(BaseWindow):
 
         ctk.CTkLabel(
             ed_head,
-            text="✏️ Časované Reels titulky:",
-            font=ctk.CTkFont(size=11, weight="bold"),
+            text="Časované Reels titulky:",
+            font=vl.font("small-strong"),
         ).pack(side="left")
 
         ed_tools = ctk.CTkFrame(ed_frame, fg_color="transparent")
@@ -1186,68 +1225,62 @@ class BionicMediaStudioApp(BaseWindow):
 
         ctk.CTkButton(
             ed_tools,
-            text="📂 Import",
+            text="Import",
             width=72,
             height=24,
-            font=ctk.CTkFont(size=11),
-            fg_color=("gray70", "#334155"),
-            hover_color=("gray60", "#475569"),
+            font=vl.font("small"),
+            **vl.button("secondary"),
             command=self._on_import_reels_subtitles,
         ).pack(side="left", padx=(0, 3))
 
         ctk.CTkButton(
             ed_tools,
-            text="🔍 Nahradit",
+            text="Nahradit",
             width=78,
             height=24,
-            font=ctk.CTkFont(size=11),
-            fg_color=("gray70", "#334155"),
-            hover_color=("gray60", "#475569"),
+            font=vl.font("small"),
+            **vl.button("secondary"),
             command=self._open_find_replace_dialog,
         ).pack(side="left", padx=3)
 
         ctk.CTkButton(
             ed_tools,
-            text="🔧 Časování",
+            text="Časování",
             width=82,
             height=24,
-            font=ctk.CTkFont(size=11),
-            fg_color=("gray70", "#334155"),
-            hover_color=("gray60", "#475569"),
+            font=vl.font("small"),
+            **vl.button("secondary"),
             command=self._on_fix_reels_timing,
         ).pack(side="left", padx=3)
 
         ctk.CTkButton(
             ed_tools,
-            text="⏱️ ±ms",
+            text="±ms",
             width=56,
             height=24,
-            font=ctk.CTkFont(size=11),
-            fg_color=("gray70", "#334155"),
-            hover_color=("gray60", "#475569"),
+            font=vl.font("small"),
+            **vl.button("secondary"),
             command=self._open_shift_timing_dialog,
         ).pack(side="left", padx=3)
 
         self.btn_reels_diff = ctk.CTkButton(
             ed_tools,
-            text="📋 Opravy / QA",
+            text="Opravy / QA",
             width=92,
             height=24,
-            font=ctk.CTkFont(size=11),
-            fg_color="#0f766e",
-            hover_color="#115e59",
+            font=vl.font("small"),
+            **vl.button("secondary"),
             command=self._open_diff_and_qa_dialog,
         )
         self.btn_reels_diff.pack(side="left", padx=3)
 
         self.btn_reels_undo = ctk.CTkButton(
             ed_tools,
-            text="↩️ Zpět",
+            text="↩ Zpět",
             width=58,
             height=24,
-            font=ctk.CTkFont(size=11),
-            fg_color=("gray70", "#475569"),
-            hover_color="#dc2626",
+            font=vl.font("small"),
+            **vl.button("secondary"),
             state="disabled",
             command=self._undo_reels_gemma,
         )
@@ -1255,7 +1288,7 @@ class BionicMediaStudioApp(BaseWindow):
 
         self.txt_reels_editor = ctk.CTkTextbox(
             ed_frame,
-            font=ctk.CTkFont(family="Consolas", size=12),
+            font=vl.font("code"),
             wrap="word",
         )
         self.txt_reels_editor.grid(row=2, column=0, padx=8, pady=(2, 4), sticky="nsew")
@@ -1264,18 +1297,18 @@ class BionicMediaStudioApp(BaseWindow):
             "1.0",
             "[00:00.20 -> 00:01.50] Ukázka dynamických titulků\n"
             "[00:01.50 -> 00:03.10] pro Reels a DaVinci Resolve!\n\n"
-            "👉 Jak na to:\n"
-            "1. Vyberte vlevo video/audio (nebo naimportujte hotové .SRT/.VTT/.ASS tlačítkem '📂 Import').\n"
+            "Jak na to:\n"
+            "1. Vyberte vlevo video/audio (nebo naimportujte hotové .SRT/.VTT/.ASS tlačítkem 'Import').\n"
             "2. Do pole 'Slovník / Opravy' můžete zadat pojmy i pravidla (např. da vinči -> DaVinci Resolve).\n"
-            "3. Klikněte na '🪄 1. Přepsat (Whisper Turbo) + Opravit (Gemma 4)' — kontrola kvality (QA) hned ukáže případná nejistá slova!",
+            "3. Klikněte na '1. Přepsat (Whisper Turbo) + Opravit (Gemma 4)' — kontrola kvality (QA) hned ukáže případná nejistá slova!",
         )
 
         # Lišta automatické diagnostiky kvality titulků (QA)
         self.lbl_reels_qa = ctk.CTkLabel(
             ed_frame,
-            text="📊 QA Diagnostika: Připraveno k přepisu nebo importu titulků.",
-            font=ctk.CTkFont(size=11),
-            text_color=("gray30", "#94a3b8"),
+            text="QA Diagnostika: Připraveno k přepisu nebo importu titulků.",
+            font=vl.font("small"),
+            text_color=vl.MUTED,
             anchor="w",
         )
         self.lbl_reels_qa.grid(row=3, column=0, padx=10, pady=(0, 6), sticky="ew")
@@ -1287,7 +1320,7 @@ class BionicMediaStudioApp(BaseWindow):
         right_col.grid_rowconfigure(1, weight=1)
 
         # Živý náhled nahoře vpravo
-        preview_box = ctk.CTkFrame(right_col, corner_radius=8, fg_color=("#0f172a", "#0f172a"))
+        preview_box = ctk.CTkFrame(right_col, **vl.card("well"))
         preview_box.grid(row=0, column=0, padx=10, pady=(8, 4), sticky="ew")
         preview_box.grid_columnconfigure(0, weight=1)
 
@@ -1302,8 +1335,8 @@ class BionicMediaStudioApp(BaseWindow):
         # Řádek 0: Šablony vzhledu (1-Click Presets)
         ctk.CTkLabel(
             style_scroll,
-            text="🎨 Šablona vzhledu (Preset jedním kliknutím):",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            text="Šablona vzhledu (Preset jedním kliknutím):",
+            font=vl.font("ui"),
         ).grid(row=0, column=0, columnspan=2, padx=8, pady=(4, 2), sticky="w")
 
         preset_row = ctk.CTkFrame(style_scroll, fg_color="transparent")
@@ -1322,19 +1355,18 @@ class BionicMediaStudioApp(BaseWindow):
 
         ctk.CTkButton(
             preset_row,
-            text="💾 Uložit styl",
+            text="Uložit styl",
             width=96,
             height=30,
-            fg_color="#0f766e",
-            hover_color="#115e59",
+            **vl.button("secondary"),
             command=self._save_custom_reels_preset,
         ).grid(row=0, column=1)
 
         # Řádek 1: Font & Velikost písma
-        ctk.CTkLabel(style_scroll, text="Font (Písmo):", font=ctk.CTkFont(size=12, weight="bold")).grid(
+        ctk.CTkLabel(style_scroll, text="Font (Písmo):", font=vl.font("ui")).grid(
             row=2, column=0, padx=8, pady=(4, 2), sticky="w"
         )
-        ctk.CTkLabel(style_scroll, text="Velikost písma:", font=ctk.CTkFont(size=12, weight="bold")).grid(
+        ctk.CTkLabel(style_scroll, text="Velikost písma:", font=vl.font("ui")).grid(
             row=2, column=1, padx=8, pady=(4, 2), sticky="w"
         )
 
@@ -1382,10 +1414,10 @@ class BionicMediaStudioApp(BaseWindow):
         self.combo_reels_fontsize.grid(row=3, column=1, padx=8, pady=(0, 8), sticky="ew")
 
         # Řádek 2: Hlavní barva textu & Barva zvýrazněného slova (Karaoke)
-        ctk.CTkLabel(style_scroll, text="Hlavní barva textu:", font=ctk.CTkFont(size=12, weight="bold")).grid(
+        ctk.CTkLabel(style_scroll, text="Hlavní barva textu:", font=vl.font("ui")).grid(
             row=4, column=0, padx=8, pady=(4, 2), sticky="w"
         )
-        ctk.CTkLabel(style_scroll, text="Barva aktivního slova (Karaoke):", font=ctk.CTkFont(size=12, weight="bold")).grid(
+        ctk.CTkLabel(style_scroll, text="Barva aktivního slova (Karaoke):", font=vl.font("ui")).grid(
             row=4, column=1, padx=8, pady=(4, 2), sticky="w"
         )
 
@@ -1409,7 +1441,7 @@ class BionicMediaStudioApp(BaseWindow):
         self._sync_color_dropdown(self.combo_reels_pcolor, self.reels_primary_hex)
         self.combo_reels_pcolor.grid(row=0, column=0, padx=(0, 4), sticky="ew")
         self.btn_pick_pcolor = ctk.CTkButton(
-            p_col_frame, text="🎨", width=34, height=30, command=lambda: self._pick_reels_color("primary")
+            p_col_frame, text="…", width=34, height=30, command=lambda: self._pick_reels_color("primary")
         )
         self.btn_pick_pcolor.grid(row=0, column=1)
 
@@ -1433,15 +1465,15 @@ class BionicMediaStudioApp(BaseWindow):
         self._sync_color_dropdown(self.combo_reels_hcolor, self.reels_highlight_hex)
         self.combo_reels_hcolor.grid(row=0, column=0, padx=(0, 4), sticky="ew")
         self.btn_pick_hcolor = ctk.CTkButton(
-            h_col_frame, text="🎨", width=34, height=30, command=lambda: self._pick_reels_color("highlight")
+            h_col_frame, text="…", width=34, height=30, command=lambda: self._pick_reels_color("highlight")
         )
         self.btn_pick_hcolor.grid(row=0, column=1)
 
         # Řádek 3: Obrys (Tloušťka + Barva) & Pozice na obrazovce
-        ctk.CTkLabel(style_scroll, text="Tloušťka a barva obrysu:", font=ctk.CTkFont(size=12, weight="bold")).grid(
+        ctk.CTkLabel(style_scroll, text="Tloušťka a barva obrysu:", font=vl.font("ui")).grid(
             row=6, column=0, padx=8, pady=(4, 2), sticky="w"
         )
-        ctk.CTkLabel(style_scroll, text="Pozice a výška titulků:", font=ctk.CTkFont(size=12, weight="bold")).grid(
+        ctk.CTkLabel(style_scroll, text="Pozice a výška titulků:", font=vl.font("ui")).grid(
             row=6, column=1, padx=8, pady=(4, 2), sticky="w"
         )
 
@@ -1466,7 +1498,7 @@ class BionicMediaStudioApp(BaseWindow):
             self.combo_reels_outline.set(self.settings["reels_outline"])
         self.combo_reels_outline.grid(row=0, column=0, padx=(0, 4), sticky="ew")
         self.btn_pick_ocolor = ctk.CTkButton(
-            o_col_frame, text="🎨", width=34, height=30, command=lambda: self._pick_reels_color("outline")
+            o_col_frame, text="…", width=34, height=30, command=lambda: self._pick_reels_color("outline")
         )
         self.btn_pick_ocolor.grid(row=0, column=1)
 
@@ -1506,7 +1538,7 @@ class BionicMediaStudioApp(BaseWindow):
         self.combo_reels_marginv.grid(row=0, column=1, padx=(3, 0), sticky="ew")
 
         # Řádek 4: Styl Karaoke / Animace
-        ctk.CTkLabel(style_scroll, text="Režim Karaoke / Animace slov:", font=ctk.CTkFont(size=12, weight="bold")).grid(
+        ctk.CTkLabel(style_scroll, text="Režim Karaoke / Animace slov:", font=vl.font("ui")).grid(
             row=8, column=0, columnspan=2, padx=8, pady=(4, 2), sticky="w"
         )
         self.combo_reels_karaoke_mode = ctk.CTkOptionMenu(
@@ -1520,14 +1552,14 @@ class BionicMediaStudioApp(BaseWindow):
         self.combo_reels_karaoke_mode.grid(row=9, column=0, columnspan=2, padx=8, pady=(0, 8), sticky="ew")
 
         # Řádek 5: Efekty (Checkboxes)
-        fx_frame = ctk.CTkFrame(style_scroll, corner_radius=8, fg_color=("#f1f5f9", "#1e293b"))
+        fx_frame = ctk.CTkFrame(style_scroll, **vl.card())
         fx_frame.grid(row=10, column=0, columnspan=2, padx=8, pady=4, sticky="ew")
         fx_frame.grid_columnconfigure((0, 1), weight=1)
 
         self.chk_reels_caps = ctk.CTkCheckBox(
             fx_frame,
             text="VELKÁ PÍSMENA (ALL CAPS)",
-            font=ctk.CTkFont(size=11),
+            font=vl.font("small"),
             command=self._update_reels_preview,
         )
         if self.settings.get("reels_caps", True):
@@ -1537,7 +1569,7 @@ class BionicMediaStudioApp(BaseWindow):
         self.chk_reels_pop = ctk.CTkCheckBox(
             fx_frame,
             text="Pop-in animace při nástupu titulku",
-            font=ctk.CTkFont(size=11),
+            font=vl.font("small"),
         )
         if self.settings.get("reels_pop", True):
             self.chk_reels_pop.select()
@@ -1546,7 +1578,7 @@ class BionicMediaStudioApp(BaseWindow):
         self.chk_reels_box = ctk.CTkCheckBox(
             fx_frame,
             text="Poloprůhledný tmavý box pod textem",
-            font=ctk.CTkFont(size=11),
+            font=vl.font("small"),
             command=self._update_reels_preview,
         )
         if self.settings.get("reels_box", False):
@@ -1556,7 +1588,7 @@ class BionicMediaStudioApp(BaseWindow):
         self.chk_reels_safezone = ctk.CTkCheckBox(
             fx_frame,
             text="Zobrazit Safe Zone v náhledu (Reels/TikTok)",
-            font=ctk.CTkFont(size=11),
+            font=vl.font("small"),
             command=self._update_reels_preview,
         )
         if self.settings.get("reels_safe_zone", False):
@@ -1564,10 +1596,10 @@ class BionicMediaStudioApp(BaseWindow):
         self.chk_reels_safezone.grid(row=1, column=1, padx=10, pady=(2, 8), sticky="w")
 
         # Řádek 6: Rozlišení videa a FPS
-        ctk.CTkLabel(style_scroll, text="Cílové rozlišení a poměr stran:", font=ctk.CTkFont(size=12, weight="bold")).grid(
+        ctk.CTkLabel(style_scroll, text="Cílové rozlišení a poměr stran:", font=vl.font("ui")).grid(
             row=11, column=0, padx=8, pady=(8, 2), sticky="w"
         )
-        ctk.CTkLabel(style_scroll, text="Snímková frekvence (FPS):", font=ctk.CTkFont(size=12, weight="bold")).grid(
+        ctk.CTkLabel(style_scroll, text="Snímková frekvence (FPS):", font=vl.font("ui")).grid(
             row=11, column=1, padx=8, pady=(8, 2), sticky="w"
         )
 
@@ -1609,8 +1641,8 @@ class BionicMediaStudioApp(BaseWindow):
         # Řádek 7: Režim exportu pro DaVinci Resolve / Přímé vypálení
         ctk.CTkLabel(
             style_scroll,
-            text="🎬 Režim exportu (DaVinci Resolve Overlay nebo Přímé vypálení do videa):",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            text="Režim exportu (DaVinci Resolve Overlay nebo Přímé vypálení do videa):",
+            font=vl.font("ui"),
         ).grid(row=13, column=0, columnspan=2, padx=8, pady=(4, 2), sticky="w")
 
         export_opts = [
@@ -1634,7 +1666,7 @@ class BionicMediaStudioApp(BaseWindow):
         self.chk_reels_burn_crop = ctk.CTkCheckBox(
             style_scroll,
             text="Při přímém vypálení (Burn-in) oříznout obraz na plný formát 9:16 (Center Crop bez černých pruhů)",
-            font=ctk.CTkFont(size=11),
+            font=vl.font("small"),
         )
         if self.settings.get("reels_burn_crop", False):
             self.chk_reels_burn_crop.select()
@@ -1643,11 +1675,10 @@ class BionicMediaStudioApp(BaseWindow):
         # Hlavní tlačítko pro vygenerování Overlaye
         self.btn_reels_export = ctk.CTkButton(
             right_col,
-            text="🎬 2. Vygenerovat Reels Video Overlay / Titulky",
+            text="2. Vygenerovat Reels Video Overlay / Titulky",
             height=44,
-            font=ctk.CTkFont(size=15, weight="bold"),
-            fg_color="#e11d48",
-            hover_color="#be123c",
+            font=vl.font("ui-lg"),
+            **vl.button("primary"),
             command=self._start_reels_export,
         )
         self.btn_reels_export.grid(row=2, column=0, padx=10, pady=(4, 8), sticky="ew")
@@ -1675,21 +1706,21 @@ class BionicMediaStudioApp(BaseWindow):
         cfg_scroll.grid_columnconfigure(0, weight=1)
 
         # --- Sekce 1: Zdroj videa / složky ---
-        src_box = ctk.CTkFrame(cfg_scroll, corner_radius=8, fg_color=("#f1f5f9", "#1e293b"))
+        src_box = ctk.CTkFrame(cfg_scroll, **vl.card())
         src_box.grid(row=0, column=0, padx=4, pady=(2, 6), sticky="ew")
         src_box.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
             src_box,
-            text="📁 1. Co analyzovat (jedno video, fronta nebo celá složka):",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            text="1. Co analyzovat (jedno video, fronta nebo celá složka):",
+            font=vl.font("ui"),
         ).grid(row=0, column=0, columnspan=2, padx=10, pady=(8, 4), sticky="w")
 
         self.combo_vision_source = ctk.CTkOptionMenu(
             src_box,
             values=VISION_SOURCE_OPTIONS,
             height=30,
-            font=ctk.CTkFont(size=11),
+            font=vl.font("small"),
         )
         if self.settings.get("vision_source") in VISION_SOURCE_OPTIONS:
             self.combo_vision_source.set(self.settings["vision_source"])
@@ -1703,7 +1734,7 @@ class BionicMediaStudioApp(BaseWindow):
             folder_row,
             height=28,
             placeholder_text="Složka videí pro dávkový AI log (např. D:\\Záběry\\Projekt)...",
-            font=ctk.CTkFont(size=11),
+            font=vl.font("small"),
         )
         if self.settings.get("vision_folder_path"):
             self.entry_vision_folder.insert(0, self.settings["vision_folder_path"])
@@ -1711,10 +1742,10 @@ class BionicMediaStudioApp(BaseWindow):
 
         ctk.CTkButton(
             folder_row,
-            text="📁 Složka",
+            text="Složka",
             width=82,
             height=28,
-            font=ctk.CTkFont(size=11),
+            font=vl.font("small"),
             command=self._on_pick_vision_folder,
         ).grid(row=0, column=1)
 
@@ -1724,7 +1755,7 @@ class BionicMediaStudioApp(BaseWindow):
         self.chk_vision_recursive = ctk.CTkCheckBox(
             src_opts_row,
             text="Včetně podsložek",
-            font=ctk.CTkFont(size=11),
+            font=vl.font("small"),
         )
         if self.settings.get("vision_folder_recursive", True):
             self.chk_vision_recursive.select()
@@ -1733,30 +1764,31 @@ class BionicMediaStudioApp(BaseWindow):
         self.chk_vision_skip_existing = ctk.CTkCheckBox(
             src_opts_row,
             text="Přeskočit již hotová videa (Resume)",
-            font=ctk.CTkFont(size=11),
+            font=vl.font("small"),
         )
         if self.settings.get("vision_skip_existing", True):
             self.chk_vision_skip_existing.select()
         self.chk_vision_skip_existing.pack(side="left")
 
         # --- Sekce 2: Lokální AI Engine & Model (Qwen3-VL / CapRL-Video-4B) ---
-        mdl_box = ctk.CTkFrame(cfg_scroll, corner_radius=8, fg_color=("#f8fafc", "#1e293b"))
+        mdl_box = ctk.CTkFrame(cfg_scroll, **vl.card())
         mdl_box.grid(row=1, column=0, padx=4, pady=6, sticky="ew")
         mdl_box.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
             mdl_box,
-            text="🧠 2. Lokální Vision AI Engine & Model (100 % u vás na PC):",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            text="2. Lokální Vision AI Engine & Model (100 % u vás na PC):",
+            font=vl.font("ui"),
         ).grid(row=0, column=0, padx=10, pady=(8, 4), sticky="w")
 
         self.combo_vision_backend = ctk.CTkOptionMenu(
             mdl_box,
             values=VISION_BACKEND_OPTIONS,
             height=30,
-            font=ctk.CTkFont(size=11),
+            font=vl.font("small"),
             command=self._on_vision_backend_change,
         )
+        self.settings["vision_backend"] = vl.strip_emoji(self.settings.get("vision_backend", ""))
         if self.settings.get("vision_backend") in VISION_BACKEND_OPTIONS:
             self.combo_vision_backend.set(self.settings["vision_backend"])
         self.combo_vision_backend.grid(row=1, column=0, padx=10, pady=(0, 6), sticky="ew")
@@ -1767,9 +1799,9 @@ class BionicMediaStudioApp(BaseWindow):
 
         self.lbl_vision_backend_status = ctk.CTkLabel(
             status_row,
-            text="🔄 Ověřuji lokální Vision AI prostředí...",
-            font=ctk.CTkFont(size=11),
-            text_color=("gray30", "#94a3b8"),
+            text="Ověřuji lokální Vision AI prostředí...",
+            font=vl.font("small"),
+            text_color=vl.MUTED,
             anchor="w",
             justify="left",
             wraplength=330,
@@ -1778,10 +1810,10 @@ class BionicMediaStudioApp(BaseWindow):
 
         ctk.CTkButton(
             status_row,
-            text="🔄 Ověřit",
+            text="Ověřit",
             width=74,
             height=26,
-            font=ctk.CTkFont(size=11),
+            font=vl.font("small"),
             command=lambda: self._start_vision_status_refresh(force=True),
         ).grid(row=0, column=1)
 
@@ -1793,7 +1825,7 @@ class BionicMediaStudioApp(BaseWindow):
         ctk.CTkLabel(
             self.vision_hf_frame,
             text="Lokální model (stáhne se 1× do models_cache/hf_vlm):",
-            font=ctk.CTkFont(size=11, weight="bold"),
+            font=vl.font("small-strong"),
         ).grid(row=0, column=0, columnspan=2, pady=(2, 2), sticky="w")
 
         hf_models = list(VISION_MODEL_CATALOG.keys())
@@ -1801,7 +1833,7 @@ class BionicMediaStudioApp(BaseWindow):
             self.vision_hf_frame,
             values=hf_models,
             height=28,
-            font=ctk.CTkFont(size=11),
+            font=vl.font("small"),
         )
         if self.settings.get("vision_hf_model") in hf_models:
             self.combo_vision_hf_model.set(self.settings["vision_hf_model"])
@@ -1815,7 +1847,7 @@ class BionicMediaStudioApp(BaseWindow):
             custom_row,
             height=26,
             placeholder_text="Volitelné: vlastní HF repo nebo lokální složka modelu na disku...",
-            font=ctk.CTkFont(size=11),
+            font=vl.font("small"),
         )
         if self.settings.get("vision_custom_model"):
             self.entry_vision_custom_model.insert(0, self.settings["vision_custom_model"])
@@ -1823,10 +1855,10 @@ class BionicMediaStudioApp(BaseWindow):
 
         ctk.CTkButton(
             custom_row,
-            text="📂",
+            text="Otevřít",
             width=32,
             height=26,
-            fg_color=("gray70", "#334155"),
+            **vl.button("secondary"),
             command=self._on_pick_vision_local_model_dir,
         ).grid(row=0, column=1)
 
@@ -1844,7 +1876,7 @@ class BionicMediaStudioApp(BaseWindow):
             prec_row,
             values=prec_opts,
             height=26,
-            font=ctk.CTkFont(size=11),
+            font=vl.font("small"),
         )
         if self.settings.get("vision_precision") in prec_opts:
             self.combo_vision_precision.set(self.settings["vision_precision"])
@@ -1852,12 +1884,11 @@ class BionicMediaStudioApp(BaseWindow):
 
         self.btn_vision_unload = ctk.CTkButton(
             prec_row,
-            text="🧹 Uvolnit VRAM",
+            text="Uvolnit VRAM",
             width=112,
             height=26,
-            font=ctk.CTkFont(size=11),
-            fg_color=("gray70", "#475569"),
-            hover_color="#dc2626",
+            font=vl.font("small"),
+            **vl.button("secondary"),
             command=self._on_unload_vision_vram,
         )
         self.btn_vision_unload.grid(row=0, column=1)
@@ -1867,55 +1898,56 @@ class BionicMediaStudioApp(BaseWindow):
         self.vision_api_frame.grid(row=4, column=0, padx=10, pady=(0, 8), sticky="ew")
         self.vision_api_frame.grid_columnconfigure(1, weight=1)
 
-        ctk.CTkLabel(self.vision_api_frame, text="Server URL:", font=ctk.CTkFont(size=11, weight="bold")).grid(
+        ctk.CTkLabel(self.vision_api_frame, text="Server URL:", font=vl.font("small-strong")).grid(
             row=0, column=0, padx=(0, 6), pady=3, sticky="w"
         )
         self.entry_vision_api_url = ctk.CTkEntry(
             self.vision_api_frame,
             height=26,
             placeholder_text="http://localhost:1235/v1 (Bionic/LM Studio) nebo :8000/v1 (vLLM) nebo :11434/v1 (Ollama)",
-            font=ctk.CTkFont(size=11),
+            font=vl.font("small"),
         )
         self.entry_vision_api_url.insert(0, self.settings.get("vision_api_url", self.settings["bionic_url"]))
         self.entry_vision_api_url.grid(row=0, column=1, pady=3, sticky="ew")
 
-        ctk.CTkLabel(self.vision_api_frame, text="Vision Model:", font=ctk.CTkFont(size=11, weight="bold")).grid(
+        ctk.CTkLabel(self.vision_api_frame, text="Vision Model:", font=vl.font("small-strong")).grid(
             row=1, column=0, padx=(0, 6), pady=3, sticky="w"
         )
         self.combo_vision_api_model = ctk.CTkOptionMenu(
             self.vision_api_frame,
             values=[self.settings.get("vision_api_model", "Auto (Qwen3-VL / CapRL)")],
             height=26,
-            font=ctk.CTkFont(size=11),
+            font=vl.font("small"),
         )
         self.combo_vision_api_model.set(self.settings.get("vision_api_model", "Auto (Qwen3-VL / CapRL)"))
         self.combo_vision_api_model.grid(row=1, column=1, pady=3, sticky="ew")
 
         # --- Sekce 3: Parametry vizuálního rozboru pro AI Video Editing ---
-        param_box = ctk.CTkFrame(cfg_scroll, corner_radius=8, fg_color=("#f1f5f9", "#1e293b"))
+        param_box = ctk.CTkFrame(cfg_scroll, **vl.card())
         param_box.grid(row=2, column=0, padx=4, pady=6, sticky="ew")
         param_box.grid_columnconfigure((0, 1), weight=1)
 
         ctk.CTkLabel(
             param_box,
-            text="🎬 3. Nastavení rozboru pro AI Video Editing:",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            text="3. Nastavení rozboru pro AI Video Editing:",
+            font=vl.font("ui"),
         ).grid(row=0, column=0, columnspan=2, padx=10, pady=(8, 4), sticky="w")
 
         self.combo_vision_mode = ctk.CTkOptionMenu(
             param_box,
             values=VISION_PROMPT_MODE_OPTIONS,
             height=28,
-            font=ctk.CTkFont(size=11),
+            font=vl.font("small"),
         )
+        self.settings["vision_prompt_mode"] = vl.strip_emoji(self.settings.get("vision_prompt_mode", ""))
         if self.settings.get("vision_prompt_mode") in VISION_PROMPT_MODE_OPTIONS:
             self.combo_vision_mode.set(self.settings["vision_prompt_mode"])
         self.combo_vision_mode.grid(row=1, column=0, columnspan=2, padx=10, pady=(0, 6), sticky="ew")
 
-        ctk.CTkLabel(param_box, text="Jazyk popisu:", font=ctk.CTkFont(size=11, weight="bold")).grid(
+        ctk.CTkLabel(param_box, text="Jazyk popisu:", font=vl.font("small-strong")).grid(
             row=2, column=0, padx=10, pady=(2, 2), sticky="w"
         )
-        ctk.CTkLabel(param_box, text="Vzorkování snímků (FPS):", font=ctk.CTkFont(size=11, weight="bold")).grid(
+        ctk.CTkLabel(param_box, text="Vzorkování snímků (FPS):", font=vl.font("small-strong")).grid(
             row=2, column=1, padx=10, pady=(2, 2), sticky="w"
         )
 
@@ -1924,7 +1956,7 @@ class BionicMediaStudioApp(BaseWindow):
             "Angličtina (en — max. detail u CapRL-Video-4B)",
             "Slovenština (sk)",
         ]
-        self.combo_vision_lang = ctk.CTkOptionMenu(param_box, values=vlang_opts, height=26, font=ctk.CTkFont(size=11))
+        self.combo_vision_lang = ctk.CTkOptionMenu(param_box, values=vlang_opts, height=26, font=vl.font("small"))
         if self.settings.get("vision_lang") in vlang_opts:
             self.combo_vision_lang.set(self.settings["vision_lang"])
         self.combo_vision_lang.grid(row=3, column=0, padx=(10, 4), pady=(0, 6), sticky="ew")
@@ -1934,15 +1966,15 @@ class BionicMediaStudioApp(BaseWindow):
             "0.5 fps (Rychlé pro dlouhá videa)",
             "2.0 fps (Vysoký detail / rychlé akce)",
         ]
-        self.combo_vision_fps = ctk.CTkOptionMenu(param_box, values=vfps_opts, height=26, font=ctk.CTkFont(size=11))
+        self.combo_vision_fps = ctk.CTkOptionMenu(param_box, values=vfps_opts, height=26, font=vl.font("small"))
         if self.settings.get("vision_fps") in vfps_opts:
             self.combo_vision_fps.set(self.settings["vision_fps"])
         self.combo_vision_fps.grid(row=3, column=1, padx=(4, 10), pady=(0, 6), sticky="ew")
 
-        ctk.CTkLabel(param_box, text="Časové okno analýzy:", font=ctk.CTkFont(size=11, weight="bold")).grid(
+        ctk.CTkLabel(param_box, text="Časové okno analýzy:", font=vl.font("small-strong")).grid(
             row=4, column=0, padx=10, pady=(2, 2), sticky="w"
         )
-        ctk.CTkLabel(param_box, text="Rozlišení snímků:", font=ctk.CTkFont(size=11, weight="bold")).grid(
+        ctk.CTkLabel(param_box, text="Rozlišení snímků:", font=vl.font("small-strong")).grid(
             row=4, column=1, padx=10, pady=(2, 2), sticky="w"
         )
 
@@ -1951,7 +1983,7 @@ class BionicMediaStudioApp(BaseWindow):
             "30 s (Menší nároky na VRAM)",
             "60 s (Delší kontext scény)",
         ]
-        self.combo_vision_window = ctk.CTkOptionMenu(param_box, values=vwin_opts, height=26, font=ctk.CTkFont(size=11))
+        self.combo_vision_window = ctk.CTkOptionMenu(param_box, values=vwin_opts, height=26, font=vl.font("small"))
         if self.settings.get("vision_window") in vwin_opts:
             self.combo_vision_window.set(self.settings["vision_window"])
         self.combo_vision_window.grid(row=5, column=0, padx=(10, 4), pady=(0, 6), sticky="ew")
@@ -1961,7 +1993,7 @@ class BionicMediaStudioApp(BaseWindow):
             "768 px (Ostré OCR texty na obrazovce)",
             "448 px (Nejrychlejší)",
         ]
-        self.combo_vision_res = ctk.CTkOptionMenu(param_box, values=vres_opts, height=26, font=ctk.CTkFont(size=11))
+        self.combo_vision_res = ctk.CTkOptionMenu(param_box, values=vres_opts, height=26, font=vl.font("small"))
         if self.settings.get("vision_res") in vres_opts:
             self.combo_vision_res.set(self.settings["vision_res"])
         self.combo_vision_res.grid(row=5, column=1, padx=(4, 10), pady=(0, 6), sticky="ew")
@@ -1970,14 +2002,14 @@ class BionicMediaStudioApp(BaseWindow):
             param_box,
             height=26,
             placeholder_text="Volitelné zaměření pro AI střih (např. 'hledej detail produktu, reakce, nepoužitelné rozmazání')...",
-            font=ctk.CTkFont(size=11),
+            font=vl.font("small"),
         )
         self.entry_vision_focus.grid(row=6, column=0, columnspan=2, padx=10, pady=(2, 6), sticky="ew")
 
         self.chk_vision_cuts = ctk.CTkCheckBox(
             param_box,
-            text="✂️ Detekovat střihy kamery (FFmpeg Scene Cuts)",
-            font=ctk.CTkFont(size=11),
+            text="Detekovat střihy kamery (FFmpeg Scene Cuts)",
+            font=vl.font("small"),
         )
         if self.settings.get("vision_detect_cuts", True):
             self.chk_vision_cuts.select()
@@ -1985,8 +2017,8 @@ class BionicMediaStudioApp(BaseWindow):
 
         self.chk_vision_audio = ctk.CTkCheckBox(
             param_box,
-            text="🎙️ Připojit i zvukový přepis (Whisper Turbo -> sjednocená osa Obraz + Zvuk)",
-            font=ctk.CTkFont(size=11),
+            text="Připojit i zvukový přepis (Whisper Turbo -> sjednocená osa Obraz + Zvuk)",
+            font=vl.font("small"),
         )
         if self.settings.get("vision_include_audio", False):
             self.chk_vision_audio.select()
@@ -1994,8 +2026,8 @@ class BionicMediaStudioApp(BaseWindow):
 
         self.chk_vision_autosave = ctk.CTkCheckBox(
             param_box,
-            text="💾 Automaticky ukládat .JSON + .MD + .SRT + DaVinci .EDL (+ Master Index složky)",
-            font=ctk.CTkFont(size=11),
+            text="Automaticky ukládat .JSON + .MD + .SRT + DaVinci .EDL (+ Master Index složky)",
+            font=vl.font("small"),
         )
         if self.settings.get("vision_auto_save", True):
             self.chk_vision_autosave.select()
@@ -2004,11 +2036,10 @@ class BionicMediaStudioApp(BaseWindow):
         # Hlavní spouštěcí tlačítko dole vlevo
         self.btn_run_vision = ctk.CTkButton(
             left_col,
-            text="👁️ Spustit vizuální analýzu (CapRL-Video-4B / Qwen3-VL)",
+            text="Spustit vizuální analýzu (CapRL-Video-4B / Qwen3-VL)",
             height=44,
-            font=ctk.CTkFont(size=14, weight="bold"),
-            fg_color="#0ea5e9",
-            hover_color="#0284c7",
+            font=vl.font("card-title"),
+            **vl.button("primary"),
             command=self._start_vision_analysis,
         )
         self.btn_run_vision.grid(row=1, column=0, padx=10, pady=(4, 8), sticky="ew")
@@ -2025,56 +2056,51 @@ class BionicMediaStudioApp(BaseWindow):
 
         ctk.CTkButton(
             v_toolbar,
-            text="📋 Kopírovat pro AI Editora",
+            text="Kopírovat pro AI Editora",
             width=165,
             height=28,
-            font=ctk.CTkFont(size=11, weight="bold"),
-            fg_color="#7c3aed",
-            hover_color="#6d28d9",
+            font=vl.font("small-strong"),
+            **vl.button("secondary"),
             command=self._copy_vision_output,
         ).pack(side="left", padx=(0, 4))
 
         ctk.CTkButton(
             v_toolbar,
-            text="💾 .JSON",
+            text=".JSON",
             width=66,
             height=28,
-            font=ctk.CTkFont(size=11),
-            fg_color="#059669",
-            hover_color="#047857",
+            font=vl.font("small"),
+            **vl.button("secondary"),
             command=lambda: self._export_vision_output("json"),
         ).pack(side="left", padx=3)
 
         ctk.CTkButton(
             v_toolbar,
-            text="📝 .MD",
+            text=".MD",
             width=62,
             height=28,
-            font=ctk.CTkFont(size=11),
-            fg_color="#059669",
-            hover_color="#047857",
+            font=vl.font("small"),
+            **vl.button("secondary"),
             command=lambda: self._export_vision_output("md"),
         ).pack(side="left", padx=3)
 
         ctk.CTkButton(
             v_toolbar,
-            text="🎬 .SRT",
+            text=".SRT",
             width=64,
             height=28,
-            font=ctk.CTkFont(size=11),
-            fg_color="#059669",
-            hover_color="#047857",
+            font=vl.font("small"),
+            **vl.button("secondary"),
             command=lambda: self._export_vision_output("srt"),
         ).pack(side="left", padx=3)
 
         ctk.CTkButton(
             v_toolbar,
-            text="🎞️ DaVinci .EDL",
+            text="DaVinci .EDL",
             width=108,
             height=28,
-            font=ctk.CTkFont(size=11, weight="bold"),
-            fg_color="#d97706",
-            hover_color="#b45309",
+            font=vl.font("small-strong"),
+            **vl.button("secondary"),
             command=lambda: self._export_vision_output("edl"),
         ).pack(side="left", padx=3)
 
@@ -2086,8 +2112,8 @@ class BionicMediaStudioApp(BaseWindow):
         self.entry_vision_search = ctk.CTkEntry(
             search_row,
             height=28,
-            placeholder_text="🔍 Hledat v událostech napříč všemi analyzovanými videi (např. 'detail', 'mikrofon', 'text', 'auto')...",
-            font=ctk.CTkFont(size=11),
+            placeholder_text="Hledat v událostech napříč všemi analyzovanými videi (např. 'detail', 'mikrofon', 'text', 'auto')...",
+            font=vl.font("small"),
         )
         self.entry_vision_search.grid(row=0, column=0, padx=(0, 4), sticky="ew")
         self.entry_vision_search.bind("<KeyRelease>", lambda _e: self._on_vision_search_changed())
@@ -2097,29 +2123,29 @@ class BionicMediaStudioApp(BaseWindow):
             text="✕",
             width=30,
             height=28,
-            fg_color=("gray70", "#334155"),
+            **vl.button("ghost"),
             command=self._clear_vision_search,
         ).grid(row=0, column=1)
 
         # Hlavní výstupní pole
         self.txt_vision_output = ctk.CTkTextbox(
             right_col,
-            font=ctk.CTkFont(family="Consolas", size=12),
+            font=vl.font("code"),
             wrap="word",
         )
         self.txt_vision_output.grid(row=2, column=0, padx=10, pady=(2, 4), sticky="nsew")
         self.txt_vision_output.insert(
             "1.0",
-            "👁️ VIZUÁLNÍ AI LOG PRO AI VIDEO EDITING (CapRL-Video-4B & Qwen3-VL)\n"
+            "VIZUÁLNÍ AI LOG PRO AI VIDEO EDITING (CapRL-Video-4B & Qwen3-VL)\n"
             "====================================================================\n\n"
             "Zde se v reálném čase zobrazí podrobný timestampovaný popis všeho, co se na videu\n"
             "(nebo v celé složce záběrů z kamery) vizuálně děje a nachází.\n\n"
-            "👉 Dva 100 % lokální způsoby spuštění na vašem PC:\n"
-            "1. 🤗 Lokální GPU (PyTorch / HuggingFace): Spustí přímo `internlm/CapRL-Video-4B` nebo\n"
+            "Dva 100 % lokální způsoby spuštění na vašem PC:\n"
+            "1. Lokální GPU (PyTorch / HuggingFace): Spustí přímo `internlm/CapRL-Video-4B` nebo\n"
             "   `Qwen/Qwen3-VL-4B-Instruct` / `8B` na vaší GPU (první instalace 1 kliknutím přes `setup_vision_ai.bat`).\n"
-            "2. 🖥️ Lokální API Server: Okamžitě funguje s vaším Bionic Studiem / LM Studiem (stačí načíst\n"
+            "2. Lokální API Server: Okamžitě funguje s vaším Bionic Studiem / LM Studiem (stačí načíst\n"
             "   GGUF model `Qwen3-VL-4B-Instruct` nebo `8B`), Ollamou nebo vLLM — bez instalace PyTorch!\n\n"
-            "📦 Výstupy připravené pro AI Video Editing & DaVinci Resolve:\n"
+            "Výstupy připravené pro AI Video Editing & DaVinci Resolve:\n"
             "• `.visual_log.json` — strukturovaná časová osa (události, záběr, objekty, OCR, střihy, audio)\n"
             "• `.visual_log.md`   — přehledný Markdown log k přímému vložení do AI střihového agenta\n"
             "• `.visual_log.srt`  — titulková stopa s popisem dění\n"
@@ -2130,9 +2156,9 @@ class BionicMediaStudioApp(BaseWindow):
         # Spodní statistický pruh
         self.lbl_vision_stats = ctk.CTkLabel(
             right_col,
-            text="📊 Připraveno. Vyberte video vlevo nebo celou složku videí a klikněte na Spustit.",
-            font=ctk.CTkFont(size=11),
-            text_color=("gray30", "#94a3b8"),
+            text="Připraveno. Vyberte video vlevo nebo celou složku videí a klikněte na Spustit.",
+            font=vl.font("small"),
+            text_color=vl.MUTED,
             anchor="w",
         )
         self.lbl_vision_stats.grid(row=3, column=0, padx=12, pady=(0, 8), sticky="ew")
@@ -2153,7 +2179,7 @@ class BionicMediaStudioApp(BaseWindow):
         whisper_bar.grid(row=0, column=0, padx=10, pady=(6, 6), sticky="ew")
         whisper_bar.grid_columnconfigure((0, 1, 2, 3), weight=1)
 
-        ctk.CTkLabel(whisper_bar, text="AI Model (Bionic Studio / Lokální):", font=ctk.CTkFont(size=12, weight="bold")).grid(
+        ctk.CTkLabel(whisper_bar, text="AI Model (Bionic Studio / Lokální):", font=vl.font("ui")).grid(
             row=0, column=0, padx=10, pady=(8, 2), sticky="w"
         )
         model_opts = [
@@ -2169,7 +2195,7 @@ class BionicMediaStudioApp(BaseWindow):
         )
         self.combo_whisper_model.grid(row=1, column=0, padx=10, pady=(0, 8), sticky="ew")
 
-        ctk.CTkLabel(whisper_bar, text="Jazyk audia:", font=ctk.CTkFont(size=12, weight="bold")).grid(
+        ctk.CTkLabel(whisper_bar, text="Jazyk audia:", font=vl.font("ui")).grid(
             row=0, column=1, padx=10, pady=(8, 2), sticky="w"
         )
         lang_opts = [
@@ -2189,7 +2215,7 @@ class BionicMediaStudioApp(BaseWindow):
         )
         self.combo_whisper_lang.grid(row=1, column=1, padx=10, pady=(0, 8), sticky="ew")
 
-        ctk.CTkLabel(whisper_bar, text="Výpočetní jednotka:", font=ctk.CTkFont(size=12, weight="bold")).grid(
+        ctk.CTkLabel(whisper_bar, text="Výpočetní jednotka:", font=vl.font("ui")).grid(
             row=0, column=2, padx=10, pady=(8, 2), sticky="w"
         )
         dev_opts = [
@@ -2204,24 +2230,24 @@ class BionicMediaStudioApp(BaseWindow):
 
         self.btn_transcribe = ctk.CTkButton(
             whisper_bar,
-            text="🎙️ Spustit AI Přepis",
+            text="Spustit AI přepis",
+            width=180,
             height=38,
-            font=ctk.CTkFont(size=14, weight="bold"),
-            fg_color="#7c3aed",
-            hover_color="#6d28d9",
+            font=vl.font("card-title"),
+            **vl.button("primary"),
             command=self._start_transcription,
         )
         self.btn_transcribe.grid(row=0, column=3, rowspan=2, padx=12, pady=8, sticky="ew")
 
         # Panel Bionic Studio / LM Studio integrace (s výběrem konkrétního LLM modelu)
-        bionic_bar = ctk.CTkFrame(tab, corner_radius=10, fg_color=("#f8fafc", "#1e293b"))
+        bionic_bar = ctk.CTkFrame(tab, **vl.card())
         bionic_bar.grid(row=1, column=0, padx=10, pady=4, sticky="ew")
         bionic_bar.grid_columnconfigure(2, weight=1)
 
         ctk.CTkLabel(
             bionic_bar,
-            text="🧠 Bionic / LM Studio:",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            text="Bionic / LM Studio:",
+            font=vl.font("ui"),
         ).grid(row=0, column=0, padx=(12, 6), pady=8, sticky="w")
 
         self.entry_bionic_url = ctk.CTkEntry(bionic_bar, width=195)
@@ -2230,9 +2256,9 @@ class BionicMediaStudioApp(BaseWindow):
 
         self.lbl_bionic_status = ctk.CTkLabel(
             bionic_bar,
-            text="🔄 Ověřuji Bionic Studio...",
-            font=ctk.CTkFont(size=11),
-            text_color=("gray30", "gray70"),
+            text="Ověřuji Bionic Studio...",
+            font=vl.font("small"),
+            text_color=vl.MUTED,
             anchor="w",
         )
         self.lbl_bionic_status.grid(row=0, column=2, padx=8, pady=8, sticky="ew")
@@ -2242,14 +2268,14 @@ class BionicMediaStudioApp(BaseWindow):
             values=[self.settings.get("bionic_llm_model", "Auto (Gemma / Výchozí)")],
             width=190,
             height=28,
-            font=ctk.CTkFont(size=11),
+            font=vl.font("small"),
         )
         self.combo_bionic_model.set(self.settings.get("bionic_llm_model", "Auto (Gemma / Výchozí)"))
         self.combo_bionic_model.grid(row=0, column=3, padx=4, pady=8)
 
         btn_test_bionic = ctk.CTkButton(
             bionic_bar,
-            text="🔄 Test",
+            text="Test",
             width=72,
             height=28,
             command=self._on_test_bionic,
@@ -2260,7 +2286,7 @@ class BionicMediaStudioApp(BaseWindow):
         ctk.CTkLabel(
             bionic_bar,
             text="AI Úkol:",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=vl.font("ui"),
         ).grid(row=1, column=0, padx=(12, 6), pady=(0, 8), sticky="w")
 
         self.combo_bionic_task = ctk.CTkOptionMenu(
@@ -2279,11 +2305,10 @@ class BionicMediaStudioApp(BaseWindow):
 
         self.btn_send_bionic = ctk.CTkButton(
             bionic_bar,
-            text="✨ Zpracovat v Bionic Studiu",
+            text="Zpracovat v Bionic Studiu",
             width=190,
             height=30,
-            fg_color="#0284c7",
-            hover_color="#0369a1",
+            **vl.button("secondary"),
             command=self._start_bionic_processing,
         )
         self.btn_send_bionic.grid(row=1, column=3, columnspan=2, padx=(4, 10), pady=(0, 8), sticky="ew")
@@ -2300,7 +2325,7 @@ class BionicMediaStudioApp(BaseWindow):
         self.chk_show_timestamps = ctk.CTkCheckBox(
             toolbar,
             text="Časové značky [MM:SS]",
-            font=ctk.CTkFont(size=12),
+            font=vl.font("body"),
             command=self._refresh_transcript_view,
         )
         self.chk_show_timestamps.select()
@@ -2308,7 +2333,7 @@ class BionicMediaStudioApp(BaseWindow):
 
         ctk.CTkButton(
             toolbar,
-            text="📋 Kopírovat",
+            text="Kopírovat",
             width=96,
             height=28,
             command=self._copy_transcript,
@@ -2316,48 +2341,44 @@ class BionicMediaStudioApp(BaseWindow):
 
         ctk.CTkButton(
             toolbar,
-            text="💾 .TXT",
+            text=".TXT",
             width=72,
             height=28,
-            fg_color="#059669",
-            hover_color="#047857",
+            **vl.button("secondary"),
             command=lambda: self._export_transcript("txt"),
         ).pack(side="left", padx=3)
 
         ctk.CTkButton(
             toolbar,
-            text="🎬 .SRT",
+            text=".SRT",
             width=74,
             height=28,
-            fg_color="#059669",
-            hover_color="#047857",
+            **vl.button("secondary"),
             command=lambda: self._export_transcript("srt"),
         ).pack(side="left", padx=3)
 
         ctk.CTkButton(
             toolbar,
-            text="🌐 .VTT",
+            text=".VTT",
             width=74,
             height=28,
-            fg_color="#059669",
-            hover_color="#047857",
+            **vl.button("secondary"),
             command=lambda: self._export_transcript("vtt"),
         ).pack(side="left", padx=3)
 
         self.btn_send_to_reels = ctk.CTkButton(
             toolbar,
-            text="🔥 Poslat do Reels Titulků",
+            text="Poslat do Reels Titulků",
             width=175,
             height=28,
-            fg_color="#e11d48",
-            hover_color="#be123c",
+            **vl.button("secondary"),
             command=self._send_transcript_to_reels,
         )
         self.btn_send_to_reels.pack(side="right", padx=3)
 
         self.txt_transcript = ctk.CTkTextbox(
             text_container,
-            font=ctk.CTkFont(family="Consolas", size=13),
+            font=vl.font("code-lg"),
             wrap="word",
         )
         self.txt_transcript.grid(row=1, column=0, padx=10, pady=(2, 10), sticky="nsew")
@@ -2367,7 +2388,7 @@ class BionicMediaStudioApp(BaseWindow):
             "Postup:\n"
             "1. Vyberte vlevo video (MP4, MOV...) nebo audio (MP3, AAC, WAV...).\n"
             "2. Klikněte na 'Spustit AI Přepis' – přepis automaticky čistí hlas, využívá slovník pojmů a filtruje Whisper halucinace.\n"
-            "3. Výsledek můžete uložit jako .TXT/.SRT/.VTT, zpracovat v Bionic Studiu, nebo jedním kliknutím poslat do '🔥 Reels Titulky'!",
+            "3. Výsledek můžete uložit jako .TXT/.SRT/.VTT, zpracovat v Bionic Studiu, nebo jedním kliknutím poslat do 'Reels Titulky'!",
         )
 
     # ------------------------------------------------------------------
@@ -2378,11 +2399,11 @@ class BionicMediaStudioApp(BaseWindow):
         tab.grid_columnconfigure(0, weight=1)
         tab.grid_rowconfigure(0, weight=1)
 
-        help_box = ctk.CTkTextbox(tab, font=ctk.CTkFont(size=13), wrap="word")
+        help_box = ctk.CTkTextbox(tab, font=vl.font("body"), wrap="word")
         help_box.grid(row=0, column=0, padx=12, pady=12, sticky="nsew")
 
         guide_text = """====================================================================
-📖 KOMPLETNÍ PRŮVODCE APLIKACÍ BIONIC MEDIA & AUDIO STUDIO (PRO EDITION)
+KOMPLETNÍ PRŮVODCE APLIKACÍ BIONIC MEDIA & AUDIO STUDIO (PRO EDITION)
 ====================================================================
 
 Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI přepisem (Whisper Turbo) a profesionálními Reels titulky pro DaVinci Resolve.
@@ -2392,9 +2413,9 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
 --------------------------------------------------------------------
 • Kalibrované Alignment Heads pro Whisper Turbo:
   Lokální GGUF model automaticky používá 6 oficiálně kalibrovaných pozornostních hlav OpenAI (`[2,4], [2,11], [3,3], [3,6], [3,11], [3,14]`) a oficiálních 88 `suppress_ids`, takže word-level časování sedí přesně na slabiku (existující cache v `models_cache` se opraví automaticky bez znovupřevodu!).
-• Hlasová předúprava (🎙️ Čištění hlasu):
+• Hlasová předúprava (Čištění hlasu):
   Před přepisem se odfiltruje dunění (< 80 Hz), šum (> 7.8 kHz) a dynamicky se vyrovná hlasitost řeči (`dynaudnorm`).
-• Anti-halucinační ochrana (🛡️ Anti-halucinace):
+• Anti-halucinační ochrana (Anti-halucinace):
   Laděné Silero VAD + `hallucination_silence_threshold` + detektor opakovacích smyček a fantomových frází („Titulky vytvořil...“, hudební halucinace v tichu).
 • Slovník pojmů a oprav (Glossary):
   Pojmy a pravidla (`DaVinci Resolve, da vinči -> DaVinci Resolve, setap -> setup`) se ukládají mezi spuštěními, předávají se přímo jako `initial_prompt` do Whisperu, do promptu Gemmy 4 i jako deterministická oprava!
@@ -2403,21 +2424,21 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
   - Nízká teplota (0.12) zabraňuje vymýšlení a přepisování správných vět.
   - Whisper předává Gemmě konkrétní nejistá slova (`prob < 0.65`), takže se model soustředí přesně na místa, kde došlo k přeslechu.
   - Ochranné guardraily zablokují případné halucinace nebo sloučení řádků.
-  - `SequenceMatcher` zarovnání slov zachová přesné Whisper časy všech nezměněných slov i tehdy, když Gemma dvě slova sloučí (např. `da vinči` ➔ `DaVinci`).
+  - `SequenceMatcher` zarovnání slov zachová přesné Whisper časy všech nezměněných slov i tehdy, když Gemma dvě slova sloučí (např. `da vinči` → `DaVinci`).
 • Lingvistické dělení bloků (čeština / slovenština / angličtina):
   Nenechává viset předložky/spojky (`v, k, s, z, na, do, se, a, the...`) na konci titulku, drží čísla s jednotkami (`16 GB`, `5060 Ti`) a automaticky uzavírá mikro-mezery (< 120 ms) proti problikávání.
 
 --------------------------------------------------------------------
 2. REELS TITULKY, NÁSTROJE EDITORU & DAVINCI RESOLVE EXPORT
 --------------------------------------------------------------------
-• 🎨 Šablony vzhledu (1-Click Presets): Hormozi Viral, Modern Creator, Neon Tech, Podcast Box, Cinematic Minimal, Viral Word-by-Word + možnost uložit vlastní preset (`💾 Uložit styl`).
+• Šablony vzhledu (1-Click Presets): Hormozi Viral, Modern Creator, Neon Tech, Podcast Box, Cinematic Minimal, Viral Word-by-Word + možnost uložit vlastní preset (`Uložit styl`).
 • Nástroje editoru:
-  - `📂 Import`: Načte existující `.SRT`, `.VTT` nebo `.ASS` titulky pro úpravu, opravu v Gemmě nebo export do DaVinci.
-  - `🔍 Nahradit`: Hromadné hledání a nahrazení napříč všemi titulky se zachováním karaoke časování.
-  - `🔧 Časování`: Okamžitě odstraní překryvy a mikro-mezery a přepočítá QA skóre.
-  - `⏱️ ±ms`: Globální posun všech titulků (např. `-50` ms pro svižnější nástup před řečí).
-  - `📋 Opravy / QA`: Zobrazí přesný seznam změn z Gemmy (před ➔ po) i podezřelé/rychlé/nejisté bloky.
-  - `↩️ Zpět`: Jedním kliknutím vrátí titulky do stavu před opravou z Gemmy.
+  - `Import`: Načte existující `.SRT`, `.VTT` nebo `.ASS` titulky pro úpravu, opravu v Gemmě nebo export do DaVinci.
+  - `Nahradit`: Hromadné hledání a nahrazení napříč všemi titulky se zachováním karaoke časování.
+  - `Časování`: Okamžitě odstraní překryvy a mikro-mezery a přepočítá QA skóre.
+  - `±ms`: Globální posun všech titulků (např. `-50` ms pro svižnější nástup před řečí).
+  - `Opravy / QA`: Zobrazí přesný seznam změn z Gemmy (před → po) i podezřelé/rychlé/nejisté bloky.
+  - `↩ Zpět`: Jedním kliknutím vrátí titulky do stavu před opravou z Gemmy.
 • Export do DaVinci Resolve:
   1) **Průhledné .MOV (ProRes 4444 Alpha)** *(Doporučeno)* — profesionální 10-bit kodek s Alfa kanálem, plynulé přehrávání v DaVinci Resolve na stopě V2!
   2) **Průhledné .MOV (QuickTime Animation qtrle)** — univerzální bezztrátová průhlednost.
@@ -2426,12 +2447,12 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
   5) Vedle videa se vždy automaticky uloží soubory `.ASS`, `.SRT` i `.VTT`.
 
 --------------------------------------------------------------------
-3. 👁️ VIZUÁLNÍ AI LOG PRO AI VIDEO EDITING (CapRL-Video-4B & Qwen3-VL)
+3. VIZUÁLNÍ AI LOG PRO AI VIDEO EDITING (CapRL-Video-4B & Qwen3-VL)
 --------------------------------------------------------------------
 • Analyzuje jednotlivé video, celou frontu nebo celou složku videí (včetně podsložek) a vytváří podrobný chronologický timestampovaný popis toho, co se v obraze děje a nachází (osoby, oblečení, akce, typ záběru, pohyb kamery, objekty, OCR texty na obrazovce, střihy).
 • Dva 100 % lokální režimy běhu u vás na PC:
-  1) **🤗 Lokální GPU (PyTorch / HuggingFace)**: Přímý běh `internlm/CapRL-Video-4B` (RL-trénovaný specialista na husté timestampované popisy videí) nebo `Qwen/Qwen3-VL-4B-Instruct` / `8B` na GPU (RTX 5060 Ti 16 GB). První instalace proběhne jedním kliknutím přes `setup_vision_ai.bat`. Modely se ukládají do `models_cache/hf_vlm`.
-  2) **🖥️ Lokální API Server**: Funguje okamžitě bez doinstalování PyTorch přes vaše **Bionic Studio / LM Studio** (stačí načíst GGUF model `Qwen3-VL-4B-Instruct` nebo `8B`), **Ollama** nebo **vLLM**.
+  1) **Lokální GPU (PyTorch / HuggingFace)**: Přímý běh `internlm/CapRL-Video-4B` (RL-trénovaný specialista na husté timestampované popisy videí) nebo `Qwen/Qwen3-VL-4B-Instruct` / `8B` na GPU (RTX 5060 Ti 16 GB). První instalace proběhne jedním kliknutím přes `setup_vision_ai.bat`. Modely se ukládají do `models_cache/hf_vlm`.
+  2) **Lokální API Server**: Funguje okamžitě bez doinstalování PyTorch přes vaše **Bionic Studio / LM Studio** (stačí načíst GGUF model `Qwen3-VL-4B-Instruct` nebo `8B`), **Ollama** nebo **vLLM**.
 • Volitelně umí připojit i **Whisper Turbo zvukový přepis** (vznikne sjednocená multimodální časová osa `[OBRAZ]` + `[ŘEČ]`), podporuje **Resume** (přeskakování již zpracovaných klipů ve složce) a vyhledávání napříč všemi analyzovanými videi.
 • Exporty připravené pro AI Video Editing & DaVinci Resolve:
   - `.visual_log.json` — strojově čitelný JSON pro AI video editing agenty / skripty
@@ -2511,25 +2532,31 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
         for child in self.file_list_frame.winfo_children():
             child.destroy()
 
-        self.lbl_queue_count.configure(text=f"Fronta souborů ({len(self.files)}):")
+        self.lbl_queue_count.configure(text=vl.kicker(f"Fronta souborů · {len(self.files)}"))
 
         for idx, fpath in enumerate(self.files):
             is_sel = fpath == self.selected_file
             ext = Path(fpath).suffix.lower()
-            icon = "🎬" if ext in SUPPORTED_VIDEO_EXTS else "🎵"
-            bg = ("#bfdbfe", "#1d4ed8") if is_sel else ("#e2e8f0", "#334155")
-
-            row_f = ctk.CTkFrame(self.file_list_frame, corner_radius=6, fg_color=bg)
+            icon = "VIDEO" if ext in SUPPORTED_VIDEO_EXTS else "AUDIO"
+            row_f = ctk.CTkFrame(
+                self.file_list_frame,
+                corner_radius=vl.RADIUS_SM,
+                fg_color=vl.ACCENT_TINT_BG if is_sel else vl.SURFACE,
+                border_width=1,
+                border_color=vl.ACCENT if is_sel else vl.LINE,
+            )
             row_f.grid(row=idx, column=0, padx=4, pady=3, sticky="ew")
             row_f.grid_columnconfigure(0, weight=1)
 
             name_btn = ctk.CTkButton(
                 row_f,
-                text=f"{icon} { os.path.basename(fpath) }",
+                text=f"{icon}  ·  {os.path.basename(fpath)}",
                 anchor="w",
                 fg_color="transparent",
-                text_color=("black", "white"),
-                hover_color=("#93c5fd", "#2563eb"),
+                border_width=0,
+                font=vl.font("small"),
+                text_color=vl.TEXT if is_sel else vl.MUTED,
+                hover_color=vl.ACCENT_TINT if is_sel else vl.NEUTRAL_HOVER,
                 height=28,
                 command=lambda p=fpath: self._select_file(p),
             )
@@ -2541,7 +2568,9 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
                 width=26,
                 height=26,
                 fg_color="transparent",
-                hover_color="#dc2626",
+                border_width=0,
+                text_color=vl.SUBTLE,
+                hover_color=vl.DANGER_TINT,
                 command=lambda p=fpath: self._remove_single_file(p),
             )
             del_btn.grid(row=0, column=1, padx=4, pady=2)
@@ -2578,10 +2607,10 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
                 else ""
             )
             txt = (
-                f"📄 {os.path.basename(fpath)}\n"
-                f"⏱️ Délka: {info['duration_str']}  |  📦 Velikost: {info['size_mb']} MB\n"
-                f"🎞️ Video: {info['video_info']}{res_fps}\n"
-                f"🔊 Audio: {info['audio_info']}"
+                f"{os.path.basename(fpath)}\n"
+                f"Délka: {info['duration_str']}  |  Velikost: {info['size_mb']} MB\n"
+                f"Video: {info['video_info']}{res_fps}\n"
+                f"Audio: {info['audio_info']}"
             )
             self.after(0, lambda t=txt: (self.lbl_file_info.configure(text=t), self._update_reels_preview()))
 
@@ -2639,7 +2668,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
         self.btn_clear_files.configure(state=state)
         self.btn_cancel.configure(state="normal" if busy else "disabled")
         if status_msg:
-            self.lbl_status.configure(text=status_msg)
+            self.lbl_status.configure(text=vl.strip_emoji(status_msg))
 
     def _on_cancel_task(self):
         if self.is_busy:
@@ -2711,7 +2740,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
                     self._set_busy(False, f"Hotovo s chybami ({success_count}/{total_files} úspěšně).")
                     messagebox.showerror("Chyba při konverzi", "\n\n".join(errors[:3]))
                 else:
-                    self._set_busy(False, f"✅ Úspěšně převedeno {success_count} audio souborů do formátu .{target_fmt.upper()}!")
+                    self._set_busy(False, f"Úspěšně převedeno {success_count} audio souborů do formátu .{target_fmt.upper()}!")
                     messagebox.showinfo(
                         "Hotovo",
                         f"Úspěšně vyexportováno {success_count} souborů do formátu .{target_fmt.upper()}!",
@@ -2785,7 +2814,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
                     self._set_busy(False, f"Hotovo s chybami ({success_count}/{total_files} úspěšně).")
                     messagebox.showerror("Chyba při konverzi videa", "\n\n".join(errors[:3]))
                 else:
-                    self._set_busy(False, f"✅ Úspěšně převedeno {success_count} videí do formátu .{target_fmt.upper()}!")
+                    self._set_busy(False, f"Úspěšně převedeno {success_count} videí do formátu .{target_fmt.upper()}!")
                     messagebox.showinfo(
                         "Hotovo",
                         f"Úspěšně převedeno {success_count} videí do formátu .{target_fmt.upper()}!",
@@ -2814,21 +2843,21 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
             messagebox.showwarning("Chybí URL", "Zadejte nebo vložte prosím odkaz na YouTube video.")
             return
 
-        self.lbl_yt_info.configure(text="🔄 Načítám informace o YouTube videu...", text_color=("gray30", "gray70"))
+        self.lbl_yt_info.configure(text="Načítám informace o YouTube videu...", text_color=vl.MUTED)
 
         def _worker():
             try:
                 info = fetch_youtube_info(url)
                 res_list = ", ".join(f"{h}p" for h in info["heights"][:6]) if info["heights"] else "Standardní"
                 txt = (
-                    f"🎬 Název: {info['title']}\n"
-                    f"👤 Kanál: {info['uploader']}   |   ⏱️ Délka: {info['duration_str']}   |   🎞️ Dostupná rozlišení: {res_list}"
+                    f"Název: {info['title']}\n"
+                    f"Kanál: {info['uploader']}   |   Délka: {info['duration_str']}   |   Dostupná rozlišení: {res_list}"
                 )
-                self.after(0, lambda t=txt: self.lbl_yt_info.configure(text=t, text_color=("#15803d", "#4ade80")))
+                self.after(0, lambda t=txt: self.lbl_yt_info.configure(text=t, text_color=vl.POSITIVE))
             except Exception as e:
                 self.after(0, lambda err=str(e): self.lbl_yt_info.configure(
-                    text=f"❌ Nepodařilo se načíst info o videu: {err}",
-                    text_color=("#b91c1c", "#f87171"),
+                    text=f"Nepodařilo se načíst info o videu: {err}",
+                    text_color=vl.DANGER,
                 ))
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -2882,7 +2911,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
                         self.selected_file = saved_file
                         self._rebuild_file_list()
                         self._update_selected_file_info()
-                    self._set_busy(False, f"✅ Staženo z YouTube: {os.path.basename(saved_file)} (složka: {out_folder})")
+                    self._set_busy(False, f"Staženo z YouTube: {os.path.basename(saved_file)} (složka: {out_folder})")
                     messagebox.showinfo(
                         "YouTube stahování dokončeno",
                         f"Soubor byl úspěšně stažen a uložen:\n{saved_file}",
@@ -2892,7 +2921,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
             except Exception as e:
                 def _err(err_msg=str(e)):
                     self.progress_bar.set(0.0)
-                    self._set_busy(False, f"❌ Chyba při stahování z YouTube: {err_msg}")
+                    self._set_busy(False, f"Chyba při stahování z YouTube: {err_msg}")
                     if not self.cancel_event.is_set():
                         messagebox.showerror("Chyba stahování z YouTube", err_msg)
 
@@ -2951,11 +2980,11 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
                 )
                 self.last_transcription = res
                 hall_note = f", odfiltrováno {res.filtered_hallucinations} halucinací" if res.filtered_hallucinations > 0 else ""
-                done_msg = f"✅ AI Přepis dokončen ({len(res.segments)} segmentů, jazyk: {res.detected_language.upper()}{hall_note})."
+                done_msg = f"AI Přepis dokončen ({len(res.segments)} segmentů, jazyk: {res.detected_language.upper()}{hall_note})."
                 self.after(0, lambda m=done_msg: self._set_busy(False, m))
             except Exception as e:
                 err_s = str(e)
-                self.after(0, lambda m=f"❌ Chyba přepisu: {err_s}": self._set_busy(False, m))
+                self.after(0, lambda m=f"Chyba přepisu: {err_s}": self._set_busy(False, m))
                 if not self.cancel_event.is_set():
                     self.after(0, lambda err=err_s: messagebox.showerror("Chyba při AI přepisu", err))
 
@@ -2965,7 +2994,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
         if not self.last_transcription or not self.last_transcription.segments:
             messagebox.showwarning(
                 "Chybí AI přepis",
-                "Nejprve prosím spusťte '🎙️ Spustit AI Přepis', aby bylo co přenést do Reels titulků.",
+                "Nejprve prosím spusťte 'Spustit AI Přepis', aby bylo co přenést do Reels titulků.",
             )
             return
 
@@ -2985,8 +3014,8 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
         self._set_reels_editor_text(format_chunks_for_editor(chunks))
         self._update_reels_qa_bar(chunks)
         self._update_reels_preview()
-        self.tabview.set("🔥 Reels Titulky & Overlay (DaVinci)")
-        self.lbl_status.configure(text=f"🔥 Převedeno {len(chunks)} bloků z AI Přepisu do Reels Titulků (se zachovaným word-level časováním).")
+        self.tabview.set(TAB_REELS)
+        self.lbl_status.configure(text=f"Převedeno {len(chunks)} bloků z AI Přepisu do Reels Titulků (se zachovaným word-level časováním).")
 
     def _append_transcript_live(self, text: str):
         self.txt_transcript.insert("end", text)
@@ -3005,7 +3034,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
             return
         self.clipboard_clear()
         self.clipboard_append(content)
-        self.lbl_status.configure(text="📋 Text byl zkopírován do schránky.")
+        self.lbl_status.configure(text="Text byl zkopírován do schránky.")
 
     def _export_transcript(self, fmt: str):
         if not self.last_transcription and fmt in {"srt", "vtt"}:
@@ -3031,7 +3060,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
 
         with open(save_path, "w", encoding="utf-8") as f:
             f.write(data)
-        self.lbl_status.configure(text=f"💾 Přepis uložen do: {save_path}")
+        self.lbl_status.configure(text=f"Přepis uložen do: {save_path}")
 
     # ------------------------------------------------------------------
     # AKCE 4: BIONIC STUDIO / LM STUDIO INTEGRACE
@@ -3044,11 +3073,11 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
 
     def _refresh_bionic_status_bg(self):
         ok, msg, llm_models = self.bionic_client.check_connection()
-        color = ("#15803d", "#4ade80") if ok else ("#b91c1c", "#f87171")
-        prefix = "🟢 " if ok else "🔴 "
+        color = vl.POSITIVE if ok else vl.DANGER
+        prefix = "" if ok else ""
 
         def _upd():
-            self.lbl_bionic_status.configure(text=prefix + msg, text_color=color)
+            self.lbl_bionic_status.configure(text=vl.strip_emoji(prefix + msg), text_color=color)
             if ok and self.entry_bionic_url.get().strip() != self.bionic_client.base_url:
                 self.entry_bionic_url.delete(0, "end")
                 self.entry_bionic_url.insert(0, self.bionic_client.base_url)
@@ -3067,7 +3096,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
         url = self.entry_bionic_url.get().strip()
         self.bionic_client.base_url = url.rstrip("/")
         self._save_settings()
-        self.lbl_bionic_status.configure(text="🔄 Testuji spojení...", text_color=("gray30", "gray70"))
+        self.lbl_bionic_status.configure(text="Testuji spojení...", text_color=vl.MUTED)
         threading.Thread(target=self._refresh_bionic_status_bg, daemon=True).start()
 
     def _start_bionic_processing(self):
@@ -3082,7 +3111,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
 
         task_prompt = self.combo_bionic_task.get()
         chosen_llm = self._get_selected_llm_model()
-        self._set_busy(True, "🧠 Odesílám přepis do Bionic Studia ke zpracování...")
+        self._set_busy(True, "Odesílám přepis do Bionic Studia ke zpracování...")
         self.progress_bar.set(0.3)
 
         def _worker():
@@ -3093,12 +3122,12 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
             def _done():
                 self.progress_bar.set(1.0 if ok else 0.0)
                 if ok:
-                    sep = "\n\n" + "=" * 65 + "\n🧠 VÝSTUP Z BIONIC STUDIA:\n" + "=" * 65 + "\n\n"
+                    sep = "\n\n" + "=" * 65 + "\nVÝSTUP Z BIONIC STUDIA:\n" + "=" * 65 + "\n\n"
                     self.txt_transcript.insert("end", sep + result_text + "\n")
                     self.txt_transcript.see("end")
-                    self._set_busy(False, "✅ Bionic Studio úspěšně zpracovalo přepis!")
+                    self._set_busy(False, "Bionic Studio úspěšně zpracovalo přepis!")
                 else:
-                    self._set_busy(False, "❌ Nelze zpracovat v Bionic Studiu.")
+                    self._set_busy(False, "Nelze zpracovat v Bionic Studiu.")
                     messagebox.showerror("Bionic Studio nedostupné", result_text)
 
             self.after(0, _done)
@@ -3163,17 +3192,17 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
 
         self._update_reels_preview()
         self._save_settings()
-        self.lbl_status.configure(text=f"🎨 Aplikována šablona vzhledu: {preset_name}")
+        self.lbl_status.configure(text=f"Aplikována šablona vzhledu: {preset_name}")
 
     def _save_custom_reels_preset(self):
         dialog = ctk.CTkInputDialog(
             text="Zadejte název vaší vlastní šablony vzhledu titulků:",
-            title="💾 Uložit vlastní šablonu stylu",
+            title="Uložit vlastní šablonu stylu",
         )
         name = dialog.get_input()
         if not name or not name.strip():
             return
-        preset_key = f"⭐ {name.strip()}"
+        preset_key = f"Vlastní · {name.strip()}"
         custom_presets = self.settings.setdefault("custom_presets", {})
         custom_presets[preset_key] = {
             "font_name": self.combo_reels_font.get(),
@@ -3192,7 +3221,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
         self.combo_reels_preset.configure(values=self._get_all_preset_names())
         self.combo_reels_preset.set(preset_key)
         self._save_settings()
-        self.lbl_status.configure(text=f"💾 Vlastní šablona '{preset_key}' byla uložena.")
+        self.lbl_status.configure(text=f"Vlastní šablona '{preset_key}' byla uložena.")
 
     def _on_preset_pcolor(self, choice: str):
         m = re.search(r"#([0-9A-Fa-f]{6})", choice)
@@ -3313,7 +3342,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
         qa = analyze_subtitle_quality(chunks)
         self.reels_last_qa = qa
         score = qa.get("score", 100)
-        color = ("#15803d", "#4ade80") if score >= 88 else (("#b45309", "#fbbf24") if score >= 70 else ("#b91c1c", "#f87171"))
+        color = vl.POSITIVE if score >= 88 else (vl.ACCENT_STRONG if score >= 70 else vl.DANGER)
         self.lbl_reels_qa.configure(text=qa.get("summary", ""), text_color=color)
 
     def _on_reels_editor_edited(self):
@@ -3327,7 +3356,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
     def _refresh_qa_and_preview_from_editor(self):
         try:
             raw = self.txt_reels_editor.get("1.0", "end").strip()
-            if not raw or "👉 Jak na to:" in raw:
+            if not raw or "Jak na to:" in raw:
                 return
             chunks = parse_chunks_from_editor(raw, self.reels_chunks)
             if chunks:
@@ -3371,7 +3400,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
             self._set_reels_editor_text(format_chunks_for_editor(chunks))
             self._update_reels_qa_bar(chunks)
             self._update_reels_preview()
-            self.lbl_status.configure(text=f"📂 Načteno {len(chunks)} titulků ze souboru {os.path.basename(fpath)}.")
+            self.lbl_status.configure(text=f"Načteno {len(chunks)} titulků ze souboru {os.path.basename(fpath)}.")
         except Exception as e:
             messagebox.showerror("Chyba při importu titulků", str(e))
 
@@ -3385,7 +3414,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
         self.reels_chunks = fixed
         self._set_reels_editor_text(format_chunks_for_editor(fixed))
         self._update_reels_qa_bar(fixed)
-        self.lbl_status.configure(text=f"🔧 Časování vyčištěno pro {len(fixed)} bloků (žádné překryvy ani mikro-mezery).")
+        self.lbl_status.configure(text=f"Časování vyčištěno pro {len(fixed)} bloků (žádné překryvy ani mikro-mezery).")
 
     def _open_shift_timing_dialog(self):
         raw_editor = self.txt_reels_editor.get("1.0", "end").strip()
@@ -3396,7 +3425,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
 
         dialog = ctk.CTkInputDialog(
             text="Posun všech titulků v milisekundách (např. -50 pro dřívější nástup, +120 pro zpoždění):",
-            title="⏱️ Globální posun časování (±ms)",
+            title="Globální posun časování (±ms)",
         )
         raw_val = dialog.get_input()
         if not raw_val:
@@ -3411,7 +3440,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
         self.reels_chunks = shifted
         self._set_reels_editor_text(format_chunks_for_editor(shifted))
         self._update_reels_qa_bar(shifted)
-        self.lbl_status.configure(text=f"⏱️ Všechny titulky posunuty o {ms:+.0f} ms.")
+        self.lbl_status.configure(text=f"Všechny titulky posunuty o {ms:+.0f} ms.")
 
     def _open_find_replace_dialog(self):
         raw_editor = self.txt_reels_editor.get("1.0", "end").strip()
@@ -3421,19 +3450,19 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
             return
 
         win = ctk.CTkToplevel(self)
-        win.title("🔍 Najít a nahradit v titulcích")
+        win.title("Najít a nahradit v titulcích")
         win.geometry("430x210")
         win.transient(self)
         win.grab_set()
         win.grid_columnconfigure(1, weight=1)
 
-        ctk.CTkLabel(win, text="Najít text:", font=ctk.CTkFont(size=12, weight="bold")).grid(
+        ctk.CTkLabel(win, text="Najít text:", font=vl.font("ui")).grid(
             row=0, column=0, padx=14, pady=(16, 6), sticky="w"
         )
         e_find = ctk.CTkEntry(win, placeholder_text="Např. da vinči")
         e_find.grid(row=0, column=1, padx=14, pady=(16, 6), sticky="ew")
 
-        ctk.CTkLabel(win, text="Nahradit za:", font=ctk.CTkFont(size=12, weight="bold")).grid(
+        ctk.CTkLabel(win, text="Nahradit za:", font=vl.font("ui")).grid(
             row=1, column=0, padx=14, pady=6, sticky="w"
         )
         e_repl = ctk.CTkEntry(win, placeholder_text="Např. DaVinci")
@@ -3454,12 +3483,12 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
                 self._set_reels_editor_text(format_chunks_for_editor(updated))
                 self._update_reels_qa_bar(updated)
                 self._update_reels_preview()
-                self.lbl_status.configure(text=f"🔍 Nahrazeno v {count} titulkových blocích (word-level časování zachováno).")
+                self.lbl_status.configure(text=f"Nahrazeno v {count} titulkových blocích (word-level časování zachováno).")
             else:
                 messagebox.showinfo("Nenalezeno", f"Výraz „{f_txt}“ nebyl v titulcích nalezen.")
             win.destroy()
 
-        ctk.CTkButton(win, text="Nahradit vše", command=_do_replace, height=34, fg_color="#2563eb").grid(
+        ctk.CTkButton(win, text="Nahradit vše", command=_do_replace, height=34, **vl.button("primary")).grid(
             row=3, column=0, columnspan=2, padx=14, pady=(10, 14), sticky="ew"
         )
         e_find.focus()
@@ -3470,16 +3499,16 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
         qa = analyze_subtitle_quality(chunks) if chunks else {}
 
         win = ctk.CTkToplevel(self)
-        win.title("📋 Přehled oprav (Gemma 4 Diff) & QA Diagnostika")
+        win.title("Přehled oprav (Gemma 4 Diff) & QA Diagnostika")
         win.geometry("760x540")
         win.transient(self)
 
-        box = ctk.CTkTextbox(win, font=ctk.CTkFont(family="Consolas", size=12), wrap="word")
+        box = ctk.CTkTextbox(win, font=vl.font("code"), wrap="word")
         box.pack(fill="both", expand=True, padx=14, pady=14)
 
         lines = []
         lines.append("=" * 68)
-        lines.append("📊 AUTOMATICKÁ DIAGNOSTIKA KVALITY TITULKŮ (QA)")
+        lines.append("AUTOMATICKÁ DIAGNOSTIKA KVALITY TITULKŮ (QA)")
         lines.append("=" * 68)
         lines.append(qa.get("summary", "Žádné titulky."))
         if qa.get("issues"):
@@ -3488,11 +3517,11 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
             for item in qa["issues"][:80]:
                 lines.append("  " + item)
         else:
-            lines.append("  ✅ Nebyly nalezeny žádné problémy s časováním, délkou ani jistotou přepisu!")
+            lines.append("  Nebyly nalezeny žádné problémy s časováním, délkou ani jistotou přepisu!")
 
         lines.append("")
         lines.append("=" * 68)
-        lines.append(f"🧠 PŘEHLED ZMĚN PROVEDENÝCH GEMMA 4 / SLOVNÍKEM ({len(self.reels_last_gemma_changes)} změn)")
+        lines.append(f"PŘEHLED ZMĚN PROVEDENÝCH GEMMA 4 / SLOVNÍKEM ({len(self.reels_last_gemma_changes)} změn)")
         lines.append("=" * 68)
         if self.reels_last_gemma_changes:
             for chg in self.reels_last_gemma_changes:
@@ -3515,7 +3544,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
         self._set_reels_editor_text(format_chunks_for_editor(self.reels_chunks))
         self._update_reels_qa_bar(self.reels_chunks)
         self._update_reels_preview()
-        self.lbl_status.configure(text="↩️ Obnoven původní přepis před korekturou Gemma 4.")
+        self.lbl_status.configure(text="↩ Obnoven původní přepis před korekturou Gemma 4.")
 
     def _start_reels_transcribe_and_correct(self):
         target_file = self.selected_file or (self.files[0] if self.files else None)
@@ -3539,7 +3568,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
         t_end = parse_time_input(self.entry_reels_end.get())
 
         self.cancel_event.clear()
-        self._set_busy(True, f"🎙️ Spouštím Whisper Turbo s přesným word-level časováním pro {os.path.basename(target_file)}...")
+        self._set_busy(True, f"Spouštím Whisper Turbo s přesným word-level časováním pro {os.path.basename(target_file)}...")
         self.progress_bar.set(0.02)
         self.txt_reels_editor.delete("1.0", "end")
         self.reels_last_gemma_changes = []
@@ -3582,7 +3611,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
                 ))
 
                 hall_tag = f" (odfiltrováno {res.filtered_hallucinations} halucinací)" if res.filtered_hallucinations > 0 else ""
-                status_note = f"✅ Whisper přepsal {len(chunks)} Reels titulků{hall_tag}."
+                status_note = f"Whisper přepsal {len(chunks)} Reels titulků{hall_tag}."
 
                 if use_gemma and chunks and not self.cancel_event.is_set():
                     pre_gemma_snapshot = copy.deepcopy(chunks)
@@ -3611,9 +3640,9 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
                             self._update_reels_preview(),
                             self.btn_reels_undo.configure(state="normal"),
                         ))
-                        status_note = f"✅ Hotovo! {g_msg}"
+                        status_note = f"Hotovo! {g_msg}"
                     else:
-                        status_note = f"✅ Whisper hotov ({len(chunks)} titulků{hall_tag}). Info z LLM: {g_msg}"
+                        status_note = f"Whisper hotov ({len(chunks)} titulků{hall_tag}). Info z LLM: {g_msg}"
                 elif glossary_text and chunks:
                     # I bez Gemmy aplikovat explicitní pravidla slovníku
                     g_chunks, g_cnt = apply_glossary_to_chunks(chunks, glossary_text)
@@ -3631,7 +3660,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
 
             except Exception as e:
                 err_s = str(e)
-                self.after(0, lambda m=f"❌ Chyba při přípravě Reels titulků: {err_s}": self._set_busy(False, m))
+                self.after(0, lambda m=f"Chyba při přípravě Reels titulků: {err_s}": self._set_busy(False, m))
                 if not self.cancel_event.is_set():
                     self.after(0, lambda err=err_s: messagebox.showerror("Chyba", err))
 
@@ -3655,7 +3684,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
         pre_snapshot = copy.deepcopy(chunks)
 
         self.cancel_event.clear()
-        self._set_busy(True, "🧠 Odesílám titulky do lokálního LLM ke kontextové opravě...")
+        self._set_busy(True, "Odesílám titulky do lokálního LLM ke kontextové opravě...")
         self.progress_bar.set(0.15)
 
         def _worker():
@@ -3684,9 +3713,9 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
                     self._update_reels_qa_bar(corrected_chunks)
                     self._update_reels_preview()
                     self.btn_reels_undo.configure(state="normal")
-                    self._set_busy(False, f"✅ {g_msg}")
+                    self._set_busy(False, f"{g_msg}")
                 else:
-                    self._set_busy(False, f"❌ {g_msg}")
+                    self._set_busy(False, f"{g_msg}")
                     if not self.cancel_event.is_set():
                         messagebox.showwarning("Gemma 4 korektura", g_msg)
 
@@ -3751,7 +3780,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
             total_dur = max(ch["end"] for ch in chunks) + 0.5
 
         self.cancel_event.clear()
-        self._set_busy(True, f"🎬 Generuji Reels Video Overlay ({os.path.basename(out_path)}, {fps} fps)...")
+        self._set_busy(True, f"Generuji Reels Video Overlay ({os.path.basename(out_path)}, {fps} fps)...")
         self.progress_bar.set(0.05)
 
         def _on_prog(frac: float, msg: str):
@@ -3778,9 +3807,9 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
             def _done():
                 self.progress_bar.set(1.0 if ok else 0.0)
                 if ok:
-                    self._set_busy(False, f"✅ Reels Overlay vyexportován: {out_path}")
+                    self._set_busy(False, f"Reels Overlay vyexportován: {out_path}")
                     davinci_tip = (
-                        "\n\n💡 TIP PRO DAVINCI RESOLVE:\n"
+                        "\n\nTIP PRO DAVINCI RESOLVE:\n"
                         "• ProRes 4444 / Průhledné .MOV: Přetáhněte soubor rovnou do Video Track 2 (V2) nad video — Alfa kanál je ihned průhledný!\n"
                         "• Černé pozadí .MP4: Vložte do V2 a v Inspectoru -> Composite Mode zvolte 'Screen' nebo 'Add'.\n"
                         "• Vedle videa byly automaticky uloženy i titulkové soubory .ASS, .SRT a .VTT."
@@ -3790,7 +3819,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
                         f"Výstup byl úspěšně uložen:\n{msg_or_path}{davinci_tip}",
                     )
                 else:
-                    self._set_busy(False, f"❌ Chyba při renderu Reels titulků: {msg_or_path}")
+                    self._set_busy(False, f"Chyba při renderu Reels titulků: {msg_or_path}")
                     if not self.cancel_event.is_set():
                         messagebox.showerror("Chyba při generování Reels Overlaye", msg_or_path)
 
@@ -3819,8 +3848,8 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
         use_hf = self._is_vision_hf_backend()
         api_url = self.entry_vision_api_url.get().strip()
         self.lbl_vision_backend_status.configure(
-            text="🔄 Ověřuji lokální Vision AI prostředí...",
-            text_color=("gray30", "#94a3b8"),
+            text="Ověřuji lokální Vision AI prostředí...",
+            text_color=vl.MUTED,
         )
         threading.Thread(
             target=self._refresh_vision_status_bg,
@@ -3833,8 +3862,8 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
             if use_hf:
                 deps = check_local_vlm_dependencies(force_refresh=force)
                 txt = deps["status_text"]
-                color = ("#15803d", "#4ade80") if deps["ready"] else ("#b91c1c", "#f87171")
-                self.after(0, lambda t=txt, c=color: self.lbl_vision_backend_status.configure(text=t, text_color=c))
+                color = vl.POSITIVE if deps["ready"] else vl.DANGER
+                self.after(0, lambda t=txt, c=color: self.lbl_vision_backend_status.configure(text=vl.strip_emoji(t), text_color=c))
                 return
 
             api = self.visual_analyzer.api_backend
@@ -3842,12 +3871,12 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
                 api.base_url = api_url.rstrip("/")
                 api.last_models = []
             ok, msg, models = api.check_connection()
-            color = ("#15803d", "#4ade80") if ok else ("#b91c1c", "#f87171")
-            prefix = "🟢 " if ok else "🔴 "
+            color = vl.POSITIVE if ok else vl.DANGER
+            prefix = "" if ok else ""
             resolved_url = api.base_url
 
             def _upd_api():
-                self.lbl_vision_backend_status.configure(text=prefix + msg, text_color=color)
+                self.lbl_vision_backend_status.configure(text=vl.strip_emoji(prefix + msg), text_color=color)
                 if ok and self.entry_vision_api_url.get().strip() != resolved_url:
                     self.entry_vision_api_url.delete(0, "end")
                     self.entry_vision_api_url.insert(0, resolved_url)
@@ -3864,7 +3893,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
                 self.after(
                     0,
                     lambda: self.lbl_vision_backend_status.configure(
-                        text=f"🔴 Ověření selhalo: {err_s[:160]}", text_color=("#b91c1c", "#f87171")
+                        text=f"Ověření selhalo: {err_s[:160]}", text_color=vl.DANGER
                     ),
                 )
             except Exception:
@@ -3879,7 +3908,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
             self.combo_vision_source.set(VISION_SOURCE_OPTIONS[2])
             self._save_settings()
             vids = collect_videos_from_folder(d, recursive=bool(self.chk_vision_recursive.get()))
-            self.lbl_status.configure(text=f"📁 Složka vybrána: nalezeno {len(vids)} videí k vizuální analýze.")
+            self.lbl_status.configure(text=f"Složka vybrána: nalezeno {len(vids)} videí k vizuální analýze.")
 
     def _on_pick_vision_local_model_dir(self):
         d = filedialog.askdirectory(title="Vyberte lokální složku staženého modelu (CapRL-Video-4B / Qwen3-VL)")
@@ -3892,7 +3921,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
         if self.is_busy:
             return
         self.visual_analyzer.unload_local_model()
-        self.lbl_status.configure(text="🧹 Lokální Vision model byl uvolněn z GPU VRAM.")
+        self.lbl_status.configure(text="Lokální Vision model byl uvolněn z GPU VRAM.")
 
     def _resolve_vision_prompt_mode(self) -> str:
         val = self.combo_vision_mode.get()
@@ -3923,7 +3952,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
             if not folder or not os.path.isdir(folder):
                 messagebox.showwarning(
                     "Chybí složka videí",
-                    "Nejprve prosím vyberte platnou složku videí tlačítkem '📁 Složka'.",
+                    "Nejprve prosím vyberte platnou složku videí tlačítkem 'Složka'.",
                 )
                 return [], None
             vids = collect_videos_from_folder(folder, recursive=bool(self.chk_vision_recursive.get()))
@@ -3994,11 +4023,11 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
         self.txt_vision_output.delete("1.0", "end")
         self.txt_vision_output.insert(
             "1.0",
-            f"👁️ Spouštím vizuální analýzu ({len(video_paths)} {'video' if len(video_paths) == 1 else 'videí'})...\n"
+            f"Spouštím vizuální analýzu ({len(video_paths)} {'video' if len(video_paths) == 1 else 'videí'})...\n"
             f"Engine: {'Lokální PyTorch GPU' if use_hf else 'Lokální API Server'} | Model: {model_id or 'Auto'}\n"
             f"{'=' * 68}\n\n",
         )
-        self._set_busy(True, f"👁️ Zahajuji vizuální analýzu ({len(video_paths)} videí)...")
+        self._set_busy(True, f"Zahajuji vizuální analýzu ({len(video_paths)} videí)...")
         self.progress_bar.set(0.02)
 
         def _on_prog(frac: float, msg: str):
@@ -4011,10 +4040,10 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
 
         def _on_video_done(idx: int, total: int, res: dict, was_skipped: bool):
             self.visual_results.append(res)
-            tag = "⏭️ (načteno z disku)" if was_skipped else f"✅ ({res.get('elapsed_sec', 0)} s)"
+            tag = "(načteno z disku)" if was_skipped else f"({res.get('elapsed_sec', 0)} s)"
             header_txt = (
                 f"\n{'=' * 68}\n"
-                f"🎬 [{idx}/{total}] {res['file_name']} ({res['duration_tc']}) {tag} "
+                f"[{idx}/{total}] {res['file_name']} ({res['duration_tc']}) {tag} "
                 f"— {len(res.get('events', []))} událostí, {len(res.get('scene_cuts', []))} střihů\n"
                 f"{'=' * 68}\n"
             )
@@ -4030,15 +4059,15 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
             """
             api = self.visual_analyzer.api_backend
             if backend_type == BACKEND_HF_LOCAL:
-                self.after(0, lambda: self.lbl_status.configure(text="🔄 Ověřuji PyTorch / CUDA prostředí..."))
+                self.after(0, lambda: self.lbl_status.configure(text="Ověřuji PyTorch / CUDA prostředí..."))
                 deps = check_local_vlm_dependencies()
                 if deps["ready"]:
                     if not deps.get("cuda_available") and "cpu" not in precision.lower():
                         warn = (
-                            "🐢 POZOR: PyTorch nevidí NVIDIA GPU (nainstalovaná CPU verze PyTorch nebo chybí ovladač).\n"
+                            "POZOR: PyTorch nevidí NVIDIA GPU (nainstalovaná CPU verze PyTorch nebo chybí ovladač).\n"
                             "   Vision model poběží na CPU — analýza bude řádově pomalejší (minuty na každých pár sekund videa).\n"
-                            "   👉 Řešení: zavřete aplikaci a spusťte 'setup_vision_ai.bat' (PyTorch s CUDA 12.8),\n"
-                            "      nebo přepněte engine na '🖥️ Lokální API Server' (Bionic / LM Studio na GPU).\n\n"
+                            "   Řešení: zavřete aplikaci a spusťte 'setup_vision_ai.bat' (PyTorch s CUDA 12.8),\n"
+                            "      nebo přepněte engine na 'Lokální API Server' (Bionic / LM Studio na GPU).\n\n"
                         )
                         self.after(0, lambda w=warn: self._append_vision_live(w))
                     return backend_type, model_id, api_url
@@ -4051,17 +4080,17 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
                 ]
                 if ok and vision_models:
                     note = (
-                        "⚠️ PyTorch / Transformers pro přímý GPU režim nejsou nainstalované "
+                        "PyTorch / Transformers pro přímý GPU režim nejsou nainstalované "
                         f"({', '.join(deps['missing']) or 'transformers'}).\n"
-                        f"➡️ Automaticky používám lokální Vision server {api.base_url} (model: {vision_models[0]}).\n\n"
+                        f"Automaticky používám lokální Vision server {api.base_url} (model: {vision_models[0]}).\n\n"
                     )
                     self.after(0, lambda n=note: self._append_vision_live(n))
                     return BACKEND_OPENAI_SERVER, None, api.base_url
                 raise RuntimeError(
-                    "Pro engine '🤗 Lokální GPU (PyTorch)' chybí knihovny: "
+                    "Pro engine 'Lokální GPU (PyTorch)' chybí knihovny: "
                     f"{', '.join(deps['missing']) or 'transformers>=4.57.0'}.\n\n"
-                    "👉 Řešení 1: Zavřete aplikaci a jednou spusťte 'setup_vision_ai.bat' ve složce programu.\n"
-                    "👉 Řešení 2: Přepněte engine na '🖥️ Lokální API Server' a v Bionic Studiu / LM Studiu "
+                    "Řešení 1: Zavřete aplikaci a jednou spusťte 'setup_vision_ai.bat' ve složce programu.\n"
+                    "Řešení 2: Přepněte engine na 'Lokální API Server' a v Bionic Studiu / LM Studiu "
                     "načtěte Vision model (např. Qwen3-VL-4B-Instruct) a spusťte server."
                 )
 
@@ -4070,8 +4099,8 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
             ok, msg, _models = api.check_connection()
             if not ok:
                 raise RuntimeError(
-                    f"{msg}\n\n👉 V Bionic Studiu / LM Studiu spusťte lokální server (Developer → Start Server) "
-                    "a načtěte Vision model (např. Qwen3-VL-4B-Instruct), pak klikněte na '🔄 Ověřit'."
+                    f"{msg}\n\nV Bionic Studiu / LM Studiu spusťte lokální server (Developer → Start Server) "
+                    "a načtěte Vision model (např. Qwen3-VL-4B-Instruct), pak klikněte na 'Ověřit'."
                 )
             return backend_type, model_id, api.base_url
 
@@ -4140,7 +4169,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
                     except Exception as fin_err:
                         import traceback
                         _log_app_error("Chyba při zobrazení výsledků vizuální analýzy:\n" + traceback.format_exc())
-                        self._set_busy(False, f"⚠️ Analýza doběhla, ale zobrazení výsledků selhalo: {fin_err}")
+                        self._set_busy(False, f"Analýza doběhla, ale zobrazení výsledků selhalo: {fin_err}")
 
                 def _finish_inner():
                     self.visual_results = results
@@ -4151,11 +4180,11 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
                     all_ok = bool(results) and not errors
                     self.lbl_vision_stats.configure(
                         text=(
-                            f"{'🟢' if all_ok else '🟠'} Hotovo: {len(results)}/{len(video_paths)} videí  •  "
+                            f"{'' if all_ok else ''} Hotovo: {len(results)}/{len(video_paths)} videí  •  "
                             f"Stopáž: {format_tc_mmss(total_dur)}  •  "
                             f"Události: {total_ev}  •  Střihy: {total_cuts}"
                         ),
-                        text_color=("#15803d", "#4ade80") if all_ok else ("#b45309", "#fbbf24"),
+                        text_color=vl.POSITIVE if all_ok else vl.ACCENT_STRONG,
                     )
                     self.progress_bar.set(1.0 if results and not errors else 0.0)
 
@@ -4167,10 +4196,10 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
                     else:
                         extra = ""
                         if master_paths.get("md"):
-                            extra = f"\n\n📦 Master Index složky uložen do:\n{master_paths['md']}\n{master_paths['json']}"
+                            extra = f"\n\nMaster Index složky uložen do:\n{master_paths['md']}\n{master_paths['json']}"
                         elif results and results[0].get("saved_files"):
                             sf = results[0]["saved_files"]
-                            extra = "\n\n💾 Automaticky uloženo:\n" + "\n".join(sf.values())
+                            extra = "\n\nAutomaticky uloženo:\n" + "\n".join(sf.values())
                         perf_warns: list[str] = []
                         for r in results:
                             for w in r.get("perf_warnings") or []:
@@ -4184,12 +4213,12 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
                                 break
                         total_elapsed = sum(float(r.get("elapsed_sec") or 0.0) for r in results)
                         perf_bits.append(f"celkem {total_elapsed:.0f} s")
-                        extra += "\n\n⏱️ " + " • ".join(perf_bits)
+                        extra += "\n\n" + " • ".join(perf_bits)
                         if perf_warns:
                             extra += "\n\n" + "\n\n".join(perf_warns[:3])
                         self._set_busy(
                             False,
-                            f"✅ Vizuální AI log hotov ({len(results)} videí, {total_ev} timestampovaných událostí, "
+                            f"Vizuální AI log hotov ({len(results)} videí, {total_ev} timestampovaných událostí, "
                             f"{total_elapsed:.0f} s)!",
                         )
                         show_fn = messagebox.showwarning if perf_warns else messagebox.showinfo
@@ -4207,9 +4236,9 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
 
                 def _err():
                     self.progress_bar.set(0.0)
-                    self._set_busy(False, f"❌ Chyba vizuální analýzy: {err_s.splitlines()[0][:200]}")
+                    self._set_busy(False, f"Chyba vizuální analýzy: {err_s.splitlines()[0][:200]}")
                     self.lbl_vision_stats.configure(
-                        text=f"❌ {err_s.splitlines()[0][:140]}", text_color=("#b91c1c", "#f87171")
+                        text=f"{err_s.splitlines()[0][:140]}", text_color=vl.DANGER
                     )
                     if not self.cancel_event.is_set():
                         messagebox.showerror("Chyba vizuální analýzy", err_s)
@@ -4250,18 +4279,18 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
                     hit_count += 1
             for seg in r.get("audio_transcript", []):
                 if q in (seg.get("text") or "").lower():
-                    v_hits.append(f"  [{format_tc_mmss(seg['start'])} - {format_tc_mmss(seg['end'])}] 🎙️ {seg['text']}")
+                    v_hits.append(f"  [{format_tc_mmss(seg['start'])} - {format_tc_mmss(seg['end'])}] {seg['text']}")
                     hit_count += 1
             if v_hits:
-                matched_lines.append(f"🎬 {r['file_name']} ({r['duration_tc']}):")
+                matched_lines.append(f"{r['file_name']} ({r['duration_tc']}):")
                 matched_lines.extend(v_hits)
                 matched_lines.append("")
 
         if matched_lines:
-            header = f"🔍 Nalezeno {hit_count} výskytů pro „{query}“ napříč {len(self.visual_results)} videi:\n\n"
+            header = f"Nalezeno {hit_count} výskytů pro „{query}“ napříč {len(self.visual_results)} videi:\n\n"
             self.txt_vision_output.insert("1.0", header + "\n".join(matched_lines))
         else:
-            self.txt_vision_output.insert("1.0", f"🔍 Výraz „{query}“ nebyl v analyzovaných videích nalezen.")
+            self.txt_vision_output.insert("1.0", f"Výraz „{query}“ nebyl v analyzovaných videích nalezen.")
 
     def _on_vision_search_changed(self):
         if not self.visual_results:
@@ -4278,7 +4307,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
             return
         self.clipboard_clear()
         self.clipboard_append(content)
-        self.lbl_status.configure(text="📋 Vizuální AI log byl zkopírován do schránky (připraveno pro AI editora).")
+        self.lbl_status.configure(text="Vizuální AI log byl zkopírován do schránky (připraveno pro AI editora).")
 
     def _export_vision_output(self, fmt: str):
         if not self.visual_results:
@@ -4322,10 +4351,10 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
 
         with open(save_path, "w", encoding="utf-8") as f:
             f.write(data)
-        self.lbl_status.configure(text=f"💾 Vizuální log uložen do: {save_path}")
+        self.lbl_status.configure(text=f"Vizuální log uložen do: {save_path}")
 
     # =========================================================================
-    #  ZÁLOŽKA: 🚀 TVC / ACTID ANALÝZA (Daidalos / Ariadna V2)
+    #  ZÁLOŽKA: TVC / ACTID ANALÝZA (Daidalos / Ariadna V2)
     # =========================================================================
     def _build_tab_actid(self):
         tab = self.tab_actid
@@ -4338,11 +4367,11 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
         header = ctk.CTkLabel(
             tab,
             text=(
-                "🚀 Identifikace TVC a klapky tahu z videa (Daidalos / Ariadna V2 — actid_video)\n"
+                "Identifikace TVC a klapky tahu z videa (Daidalos / Ariadna V2 — actid_video)\n"
                 "Synchronizuje hodiny kamery z RGB LED Masteru, sleduje kvadrantové terče s přesností pod pixel "
                 "a vygeneruje parametry pro Ariadnu V2 a LandSim_Light."
             ),
-            font=ctk.CTkFont(size=12),
+            font=vl.font("body"),
             justify="left",
             anchor="w",
         )
@@ -4393,23 +4422,23 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
         abox.grid(row=3, column=0, padx=14, pady=6, sticky="ew")
 
         self.btn_actid_setup = ctk.CTkButton(
-            abox, text="🎯 Označit LED a terče (Setup)", command=self._actid_open_setup
+            abox, text="Označit LED a terče (Setup)", command=self._actid_open_setup
         )
         self.btn_actid_setup.pack(side="left", padx=(0, 8))
 
         self.btn_actid_run = ctk.CTkButton(
-            abox, text="🚀 Spustit ACTID analýzu", fg_color="#16a34a", hover_color="#15803d",
+            abox, text="Spustit ACTID analýzu", **vl.button("primary"),
             command=self._actid_start_analysis
         )
         self.btn_actid_run.pack(side="left", padx=8)
 
         self.btn_actid_html = ctk.CTkButton(
-            abox, text="📊 Otevřít HTML zprávu", state="disabled", command=self._actid_open_html
+            abox, text="Otevřít HTML zprávu", state="disabled", command=self._actid_open_html
         )
         self.btn_actid_html.pack(side="left", padx=8)
 
         # Output log box
-        self.txt_actid_log = ctk.CTkTextbox(tab, font=ctk.CTkFont(family="Consolas", size=12))
+        self.txt_actid_log = ctk.CTkTextbox(tab, font=vl.font("code"))
         self.txt_actid_log.grid(row=4, column=0, padx=14, pady=(4, 12), sticky="nsew")
         self.txt_actid_log.insert(
             "1.0",
@@ -4497,7 +4526,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
         setup = run_interactive_setup(video_p, existing_setup=existing, axis=axis)
         if setup is not None:
             setup.save(setup_path)
-            self.txt_actid_log.insert("end", f"\n✅ Setup uložen: {setup_path}\n")
+            self.txt_actid_log.insert("end", f"\nSetup uložen: {setup_path}\n")
             self.txt_actid_log.see("end")
 
     def _actid_start_analysis(self):
@@ -4553,7 +4582,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
             try:
                 def _cb(msg: str, frac: float):
                     self.after(0, lambda m=msg, f=frac: (
-                        self.lbl_status.configure(text=f"🚀 ACTID ({int(f * 100)} %): {m}"),
+                        self.lbl_status.configure(text=f"ACTID ({int(f * 100)} %): {m}"),
                         self.progress_bar.set(f) if hasattr(self, "progress_bar") else None,
                     ))
 
@@ -4593,7 +4622,7 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
                     self.btn_actid_html.configure(state="normal")
                     self.btn_actid_run.configure(state="normal")
                     self._actid_running = False
-                    self.lbl_status.configure(text=f"✅ ACTID analýza hotova: {outputs['html'].name}")
+                    self.lbl_status.configure(text=f"ACTID analýza hotova: {outputs['html'].name}")
 
                 self.after(0, _done_ui)
             except Exception as exc:
@@ -4601,11 +4630,11 @@ Plně lokální desktopová aplikace pro práci s videem, zvukem, přesným AI p
                 tb = traceback.format_exc()
 
                 def _err_ui():
-                    self.txt_actid_log.insert("end", f"\n❌ CHYBA:\n{exc}\n\n{tb}\n")
+                    self.txt_actid_log.insert("end", f"\nCHYBA:\n{exc}\n\n{tb}\n")
                     self.txt_actid_log.see("end")
                     self.btn_actid_run.configure(state="normal")
                     self._actid_running = False
-                    self.lbl_status.configure(text=f"❌ ACTID analýza selhala: {exc}")
+                    self.lbl_status.configure(text=f"ACTID analýza selhala: {exc}")
 
                 self.after(0, _err_ui)
 
