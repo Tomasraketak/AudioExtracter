@@ -48,6 +48,7 @@ from actid_video.synthetic import (  # noqa: E402
     SyntheticScenario,
     generate_synthetic_actid_log,
     generate_synthetic_dataset,
+    simulate_master_run,
 )
 
 
@@ -158,6 +159,39 @@ def test_parser_interrupted_kd(tmp_path: Path, reason: str):
     assert abs(float(cmd_after["u"][0])) < 1e-6
 
 
+@pytest.mark.parametrize("axis,drop,jump", [("X", 0.0, 0.45), ("X", 0.25, 0.45), ("C", 0.15, 0.30), ("Y", 0.30, None)])
+def test_command_reconstruction_matches_firmware_ticks(tmp_path: Path, axis: str, drop: float, jump):
+    """
+    The Master's 5 ms tick grid is not aligned with t0_us and a loop overrun re-phases it
+    (Master_MCU.ino loop()). The reconstructed command must still match the pulse the
+    firmware really wrote, tick by tick, with up to 30 % of the K-lines lost; outside the
+    program the axis is parked (servos_park(): TVC at trim, clamp OPEN).
+    """
+    scen = SyntheticScenario(axis=axis, mask=MASK_ALL, hold_ms=300, drop_k_fraction=drop,
+                             phase_jump_at_frac=jump, write_latency_us=0, tick_phase_us=3100,
+                             t0_us=(1 << 32) - 3_000_000, seed=5)
+    run = parse_actid_file(generate_synthetic_actid_log(tmp_path / "ticks.actid", scen))
+    truth = simulate_master_run(scen)
+    t_end = truth["t_end_us"] * 1e-6
+    assert abs(run.t_end_s - t_end) < 1e-3
+
+    t = np.random.default_rng(1).uniform(-1.0, t_end + 1.0, 100_000)
+    ct = truth["cmd_t_us"] * 1e-6
+    k = np.searchsorted(ct, t, side="right") - 1
+    ref = np.where(k >= 0, truth["cmd_phys"][np.clip(k, 0, None)], truth["park_phys"])
+    ref = np.where(t >= t_end, truth["park_phys"], ref)
+    est = run.command_at(t)["phys"]
+    bad = np.abs(est - ref) > 1e-3 * abs(run.phys_per_u)
+    # only the ticks between a re-phase and the next logged tick may differ
+    assert bad.mean() < 0.005, f"{bad.mean() * 100:.2f} % of samples differ from the firmware command"
+
+    park = run.command_at(np.array([-0.5, t_end + 0.5]))["u"]
+    assert np.allclose(park, 1.0 if axis == "C" else 0.0)
+    # every LED edge of the firmware is in the reconstructed list (observed or inferred)
+    assert len(run.edges) == len(truth["led_c"])
+    assert [e.led for e in run.edges] == list(truth["led_c"])
+
+
 # =============================================================================
 #  2. End-to-end synthetic TVC video verification (tau, wn, Vmax, gain tolerances)
 # =============================================================================
@@ -263,8 +297,28 @@ def test_end_to_end_synthetic_tvc_recovery(tmp_path: Path):
     rec_upd = jdata["ariadna_recommendations"]["srv.tvc_us_per_deg"]["recommended"]
     assert abs(rec_upd - (10.0 / 0.94)) < 0.25
 
+    # Trim cannot be seen on video (the zero is the u = 0 position): never "recommend" a change
+    trim = jdata["ariadna_recommendations"]["srv.tvc_x_trim_us"]
+    assert trim["measurable_from_video"] is False and trim["recommended"] == trim["current"]
+
+    # gim.servo_wn_rads / gim.lag_s are for the firmware's own servo model (zeta fixed 0.7)
+    rec_wn = jdata["ariadna_recommendations"]["gim.servo_wn_rads"]["recommended"]
+    rec_lag = jdata["ariadna_recommendations"]["gim.lag_s"]["recommended"]
+    assert abs(rec_wn - true_p.wn_rads) / true_p.wn_rads <= 0.10, f"gim.servo_wn_rads {rec_wn}"
+    assert abs(rec_lag - true_p.tau_s) <= 0.003, f"gim.lag_s {rec_lag}"
+
+    # LandSim_Light: its own servo model fitted (servo-shaft units), firmware constants kept
     ls_cfg = jdata["landsim_recommendations"]["config_fields"]
     assert abs(ls_cfg["servo_speed"] - (true_p.vmax * 2.0)) / (true_p.vmax * 2.0) <= 0.05
+    assert abs(ls_cfg["servo_accel"] - (true_p.amax * 2.0)) / (true_p.amax * 2.0) <= 0.15
+    assert ls_cfg["servo_quant"] == pytest.approx(0.15)
+    assert ls_cfg["servo_max"] == pytest.approx(10.0)
+
+    # Ramp tracking lag is measured against the gain-corrected command: tau + 2 zeta / wn
+    # + half a 5 ms tick + a little backlash, NOT the (1 - K) * t error of a 6 % gain error
+    lag = jdata["groups"]["ramps_summary"]["median_tracking_lag_ms"]
+    lag_expected = (true_p.tau_s + 2.0 * true_p.zeta / true_p.wn_rads + 0.0025) * 1e3
+    assert lag is not None and abs(lag - lag_expected) < 8.0, f"ramp lag {lag:.1f} ms, expected ~{lag_expected:.1f}"
     html_text = outputs["html"].read_text(encoding="utf-8")
     assert "Ověření synchronizace hodin a klasifikace LED" in html_text
     assert "data:image/png;base64," in html_text
@@ -340,6 +394,9 @@ def test_end_to_end_synthetic_clamp_and_cli(tmp_path: Path):
     assert jdata["ariadna_recommendations"]["DG_CLAMP_RATE"]["firmware_default"] == pytest.approx(12.84)
     rec_rate = jdata["ariadna_recommendations"]["DG_CLAMP_RATE"]["recommended"]
     assert rec_rate is not None and abs(rec_rate - true_p.vmax) / true_p.vmax <= 0.08
-    assert jdata["landsim_recommendations"]["config_fields"]["throttle_speed"] == pytest.approx(rec_rate, rel=0.02)
+    thr = jdata["landsim_recommendations"]["config_fields"]["throttle_speed"]
+    assert thr is not None and abs(thr - true_p.vmax) / true_p.vmax <= 0.08
+    # k cannot be measured from video: the clamp pulses are reported, not changed
+    assert jdata["ariadna_recommendations"]["srv.clamp_open_us"]["recommended"] == pytest.approx(1900.0)
     # Bode small sines should be populated
     assert jdata["groups"]["sines_summary"]["small"]["n_freqs"] >= 7

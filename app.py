@@ -2541,7 +2541,12 @@ Kontrola výsledků (vždy před použitím čísel):
 
 Výstupy (ve výstupní složce, jinak vedle videa):
   • actid_<osa>_report.html – česká zpráva s grafy: rezidua hodin a matice záměn LED, příkaz vs. skutečnost po skupinách (skoky, rampy, malý a velký sinus, PRBS), metriky skoků, saturace rychlosti, Bodeho graf, porovnání modelů a doporučené parametry.
-  • actid_<osa>_result.json – všechny parametry s nejistotami a jednotkami, blok ariadna_recommendations (gim.servo_wn_rads, gim.lag_s, srv.tvc_us_per_deg, srv.tvc_*_trim_us, srv.clamp_*_us, srovnání s DG_CLAMP_RATE) a blok landsim_recommendations pro tvc_sim.py v LandSim_Light.
+  • actid_<osa>_result.json – všechny parametry s nejistotami a jednotkami, blok ariadna_recommendations (gim.servo_wn_rads, gim.lag_s, srv.tvc_us_per_deg, srovnání s DG_CLAMP_RATE) a blok landsim_recommendations pro tvc_sim.py v LandSim_Light.
+
+Jak číst doporučení (aby odpovídala tomu, co počítá firmware a LandSim):
+  • gim.servo_wn_rads a gim.lag_s jsou pro model serva, který běží v Navigation MCU (gim.comp): 2. řád s pevným ζ = 0,7 při 200 Hz. Program je proto fituje právě tímto modelem (malé signály), ne volným fitem. gim.lag_s obsahuje jen zpoždění od Masteru po pohyb trysky – přičtěte zpoždění IMU/odhadu; firmware ho zaokrouhlí na 5 ms takty.
+  • LandSim_Light (servo_speed, servo_accel, ctrl_lag, throttle_speed, throttle_accel) se fituje přímo modelem aktuátoru z tvc_sim.py; servo_* jsou ve stupních hřídele serva. servo_max = 10° a servo_quant = 0,15° jsou konstanty firmwaru a zůstávají.
+  • Střed TVC (srv.tvc_*_trim_us) a krajní polohy klapky (srv.clamp_*_us) se z videa změřit nedají (nula úhlu = poloha při povelu 0, podíl tahu k jen přes statický zážeh) – program je jen vypíše a nemění.
   • actid_<osa>_timeseries.csv – časové řady v čase Masteru (příkaz, barva LED, změřený úhel, rychlost, zrychlení, výstup modelu, reziduum).
 
 Příkazová řádka (stejná funkce bez GUI):
@@ -4645,6 +4650,7 @@ Příkazová řádka (stejná funkce bez GUI):
             return
         try:
             default_setup_json_path, fmt_cm, run_pipe, _, _, SetupConfig = self._actid_import_pkg()
+            from actid_video.actid_video import format_recommendations_text as fmt_rec
         except Exception as exc:
             messagebox.showerror(
                 "Chybí knihovny pro actid_video",
@@ -4713,6 +4719,7 @@ Příkazová řádka (stejná funkce bez GUI):
                     f"Vybraný model: {model.selected_name} (R² = {model.models[model.selected_name].full_r2:.4f})\n"
                     f"  tau = {bp.tau_s * 1e3:.2f} ms | wn = {bp.wn_rads:.1f} rad/s | zeta = {bp.zeta:.3f}\n"
                     f"  Vmax = {bp.vmax:.2f} | Amax = {bp.amax:.1f} | backlash = {bp.backlash:.4f} | gain = {bp.gain:.4f}\n\n"
+                    f"{fmt_rec(model)}\n"
                     f"JSON : {outputs['json']}\n"
                     f"CSV  : {outputs['csv']}\n"
                     f"HTML : {outputs['html']}\n"
@@ -4732,12 +4739,14 @@ Příkazová řádka (stejná funkce bez GUI):
                 import traceback
                 tb = traceback.format_exc()
 
-                def _err_ui():
-                    self.txt_actid_log.insert("end", f"\nCHYBA:\n{exc}\n\n{tb}\n")
+                # Bind the message now: Python deletes `exc` when the except block ends,
+                # so a callback that runs later via after() must not refer to it.
+                def _err_ui(err_msg=str(exc), tb_txt=tb):
+                    self.txt_actid_log.insert("end", f"\nCHYBA:\n{err_msg}\n\n{tb_txt}\n")
                     self.txt_actid_log.see("end")
                     self.btn_actid_run.configure(state="normal")
                     self._actid_running = False
-                    self.lbl_status.configure(text=f"ACTID analýza selhala: {exc}")
+                    self.lbl_status.configure(text=f"ACTID analýza selhala: {err_msg}")
 
                 self.after(0, _err_ui)
 

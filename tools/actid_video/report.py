@@ -220,6 +220,7 @@ def build_result_dict(
             "prbs_summary": groups.prbs_summary,
             "clamp_static_curve": sig.clamp_angle_to_k,
         },
+        "equivalent_models": model.equivalent_models,
         "ariadna_recommendations": model.ariadna_recommendations,
         "landsim_recommendations": model.landsim_recommendations,
     }
@@ -542,12 +543,33 @@ def write_html_report(
     for k, v in model.ariadna_recommendations.items():
         if isinstance(v, dict) and "recommended" in v:
             cur = v.get("current", v.get("firmware_default", "—"))
+            rec = v["recommended"]
+            rec_txt = "nelze z videa" if v.get("measurable_from_video") is False else str(rec)
             ar_rows += (
                 f"<tr><td><code>{_html.escape(k)}</code></td>"
-                f"<td><strong>{_html.escape(str(v['recommended']))}</strong></td>"
+                f"<td><strong>{_html.escape(rec_txt)}</strong></td>"
                 f"<td>{_html.escape(str(cur))}</td>"
-                f"<td>{_html.escape(str(v.get('unit', '')))}</td></tr>"
+                f"<td>{_html.escape(str(v.get('unit', '')))}</td>"
+                f'<td class="note">{_html.escape(str(v.get("note", "")))}</td></tr>'
             )
+
+    eq_rows = ""
+    eq_labels = {"firmware_servo": "Model serva ve firmwaru (gim.comp)", "landsim": "LandSim_Light tvc_sim.py"}
+    for key, e in (model.equivalent_models or {}).items():
+        if not isinstance(e, dict):
+            continue
+        tau_v = e.get("tau_s")
+        parts = [f"τ = {_fmt(tau_v * 1e3 if tau_v is not None else None, 2, ' ms')}"]
+        if "wn_rads" in e:
+            parts.append(f"ωn = {_fmt(e['wn_rads'], 1, ' rad/s')} (ζ = {_fmt(e.get('zeta'), 2)})")
+        if "speed" in e:
+            parts.append(f"rychlost = {_fmt(e['speed'], 2, f' {unit_sym}/s')}, zrychlení = {_fmt(e.get('accel'), 0, f' {unit_sym}/s²')}")
+        eq_rows += (
+            f"<tr><td>{_html.escape(eq_labels.get(key, key))}</td><td>{_html.escape(str(e.get('model', '')))}</td>"
+            f"<td>{_html.escape(', '.join(parts))}</td><td>{_fmt(e.get('train_rmse'), 4)}</td>"
+            f"<td>{_fmt(e.get('val_rmse'), 4)}</td></tr>"
+        )
+    ls_notes = "".join(f"<li>{_html.escape(str(n))}</li>" for n in model.landsim_recommendations.get("notes", []))
 
     landsim_json = _html.escape(json.dumps(model.landsim_recommendations, indent=2, ensure_ascii=False))
 
@@ -583,6 +605,7 @@ def write_html_report(
   tr.selected-row {{ background: #eff6ff; font-weight: 600; }}
   pre {{ background: #0f172a; color: #e2e8f0; padding: 14px; border-radius: 8px; overflow-x: auto; font-size: 0.84rem; }}
   code {{ background: #e2e8f0; padding: 1px 5px; border-radius: 4px; font-size: 0.88em; }}
+  td.note {{ text-align: left; color: #475569; font-size: 0.8rem; max-width: 460px; }}
 </style>
 </head>
 <body>
@@ -663,12 +686,19 @@ def write_html_report(
   </table>
 
   <h2>8. Doporučené parametry pro Ariadnu V2 a LandSim_Light</h2>
+  <p>Firmware i LandSim počítají s jednoduššími modely aktuátoru než fyzikální model výše. Doporučené
+  hodnoty proto pocházejí z fitu PŘESNĚ těch modelů, které firmware a simulátor používají:</p>
+  <table>
+    <thead><tr><th>Spotřebitel</th><th>Model</th><th>Parametry</th><th>Train RMSE [{unit_sym}]</th><th>Val RMSE [{unit_sym}]</th></tr></thead>
+    <tbody>{eq_rows if eq_rows else '<tr><td colspan="5">—</td></tr>'}</tbody>
+  </table>
   <h3>Ariadna V2 (firmware parametry)</h3>
   <table>
-    <thead><tr><th>Parametr</th><th>Doporučená hodnota</th><th>Původní / výchozí</th><th>Jednotka</th></tr></thead>
+    <thead><tr><th>Parametr</th><th>Doporučená hodnota</th><th>Původní / výchozí</th><th>Jednotka</th><th>Poznámka</th></tr></thead>
     <tbody>{ar_rows}</tbody>
   </table>
   <h3>LandSim_Light (<code>tvc_sim.py</code>)</h3>
+  <ul>{ls_notes}</ul>
   <pre>{landsim_json}</pre>
 </div>
 </body>

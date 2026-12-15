@@ -22,10 +22,9 @@ from typing import Any
 import cv2
 import numpy as np
 
-from .actid_parser import ActidRun, parse_actid_file
 from .led_sync import LedRoi
 from .model_fit import ActuatorParams, simulate_nonlinear_actuator
-from .plan_loader import LED_NAMES, MASK_ALL, build_plan, plan_duration_ms, seg_led, seg_u
+from .plan_loader import MASK_ALL, build_plan, plan_duration_ms, seg_led, seg_u
 from .target_tracker import SetupConfig, TargetSpec
 
 _LED_BGR_MAP: dict[str, tuple[int, int, int]] = {
@@ -50,6 +49,15 @@ class SyntheticScenario:
     amax_deg: float = 5.0
     t0_us: int = 1_000_000
     tick_us: int = 5000
+    # Firmware tick timing (Master_MCU.ino loop()): the 5 ms tick grid is NOT aligned with
+    # t0_us (ACTID starts from usb_service(), the first actid_service() tick comes later),
+    # a loop overrun re-phases it (next_us = micros() + period), the command is printed
+    # after the PCA9685 write and the LED a little after that.
+    tick_phase_us: int = 2300
+    phase_jump_at_frac: float | None = 0.45
+    phase_jump_us: int = 1700
+    write_latency_us: int = 150
+    led_latency_us: int = 100
     drop_k_fraction: float = 0.08
     true_params: ActuatorParams = None  # type: ignore[assignment]
     # Camera & video parameters
@@ -90,6 +98,110 @@ class SyntheticScenario:
                 )
 
 
+def _master_params(scenario: SyntheticScenario) -> dict[str, Any]:
+    if scenario.axis == "C":
+        return {"sv": 2, "unit": "k", "phys0": 0.55, "phys_u": 0.45, "us0": 1525.0, "us_u": 375.0,
+                "park_u": 1.0,   # servos_park(): clamp OPEN
+                "gui_params": {"srv.clamp_closed_us": 1150.0, "srv.clamp_open_us": 1900.0,
+                               "gim.servo_wn_rads": 60.0, "gim.lag_s": 0.010}}
+    return {"sv": 0 if scenario.axis == "X" else 1, "unit": "deg_nozzle", "phys0": 0.0,
+            "phys_u": scenario.amax_deg, "us0": 1500.0, "us_u": scenario.amax_deg * 2.0 * 10.0,
+            "park_u": 0.0,       # servos_park(): TVC at trim
+            "gui_params": {"srv.tvc_x_trim_us": 1500.0, "srv.tvc_y_trim_us": 1500.0,
+                           "srv.tvc_us_per_deg": 10.0, "gim.servo_wn_rads": 60.0, "gim.lag_s": 0.010}}
+
+
+def _quantize_us(us_raw: float) -> float:
+    us_lim = min(max(us_raw, 900.0), 2100.0)
+    sc = 4096.0 * 339.0 * 1e-6
+    return round(us_lim * sc) / sc
+
+
+def simulate_master_run(
+    scenario: SyntheticScenario,
+    stop_after_s: float | None = None,
+) -> dict[str, Any]:
+    """
+    Replay Master_MCU.ino actid_service() / aid_run_tick() tick by tick, independently of
+    the analyser's parser. Times are microseconds after t0_us (KH).
+
+    Returns the KS / KE / KD events plus the TRUE command (pulse actually written, as
+    physical units) and the true LED timeline, which the synthetic video is rendered from.
+    """
+    plan = build_plan(scenario.mask, scenario.hold_ms)
+    if not plan:
+        raise ValueError(f"Invalid plan mask={scenario.mask}, hold_ms={scenario.hold_ms}")
+    mp = _master_params(scenario)
+    seg_starts_us: list[int] = []
+    acc_us = 0
+    for sg in plan:
+        seg_starts_us.append(acc_us)
+        acc_us += int(sg["dur_ms"]) * 1000
+    total_us = acc_us
+    stop_us = int(stop_after_s * 1e6) if stop_after_s is not None else None
+    jump_at_us = int(scenario.phase_jump_at_frac * total_us) if scenario.phase_jump_at_frac is not None else None
+
+    tick = int(scenario.tick_us)
+    t_tick = int(scenario.tick_phase_us) % tick or tick   # first tick after t0
+    jumped = False
+    seg_i = 0
+    led_prev: str | None = None
+    ks: list[dict[str, Any]] = []
+    ke: list[dict[str, Any]] = []
+    cmd_t: list[int] = []
+    cmd_phys: list[float] = []
+    led_t: list[int] = []
+    led_c: list[str] = []
+    us_prev: float | None = None
+    t_end_us = 0
+    while True:
+        if stop_us is not None and t_tick >= stop_us:
+            t_end_us = t_tick + 50
+            break
+        new_seg = led_prev is None
+        done = False
+        while t_tick - seg_starts_us[seg_i] >= int(plan[seg_i]["dur_ms"]) * 1000:
+            seg_i += 1
+            if seg_i >= len(plan):
+                done = True
+                break
+            new_seg = True
+        if done:
+            t_end_us = t_tick + 50
+            break
+        sg = plan[seg_i]
+        dt_s = (t_tick - seg_starts_us[seg_i]) * 1e-6
+        u_val = seg_u(sg, dt_s)
+        led = seg_led(sg, dt_s)
+        us_q = _quantize_us(mp["us0"] + u_val * mp["us_u"])
+        t_cmd = t_tick + int(scenario.write_latency_us)
+        if us_q != us_prev:
+            us_prev = us_q
+            cmd_t.append(t_cmd)
+            cmd_phys.append(mp["phys0"] + (us_q - mp["us0"]) / mp["us_u"] * mp["phys_u"])
+        if new_seg:
+            ks.append({"t_nom": seg_starts_us[seg_i], "t_cmd": t_cmd, "idx": seg_i, "seg": sg})
+        if led != led_prev:
+            led_prev = led
+            t_led = t_cmd + int(scenario.led_latency_us)
+            ke.append({"t_led": t_led, "t_cmd": t_cmd, "led": led, "u": u_val, "us": us_q,
+                       "phys": mp["phys0"] + u_val * mp["phys_u"]})
+            led_t.append(t_led)
+            led_c.append(led)
+        t_tick += tick
+        if jump_at_us is not None and not jumped and t_tick >= jump_at_us:
+            t_tick += int(scenario.phase_jump_us)     # loop overrun: the grid re-phases
+            jumped = True
+
+    park_phys = mp["phys0"] + (_quantize_us(mp["us0"] + mp["park_u"] * mp["us_u"]) - mp["us0"]) / mp["us_u"] * mp["phys_u"]
+    return {
+        "plan": plan, "master": mp, "ks": ks, "ke": ke, "t_end_us": t_end_us,
+        "cmd_t_us": np.asarray(cmd_t, dtype=np.float64), "cmd_phys": np.asarray(cmd_phys, dtype=np.float64),
+        "park_phys": float(park_phys),
+        "led_t_us": np.asarray(led_t, dtype=np.float64), "led_c": led_c,
+    }
+
+
 def generate_synthetic_actid_log(
     out_path: str | Path,
     scenario: SyntheticScenario,
@@ -98,110 +210,60 @@ def generate_synthetic_actid_log(
 ) -> Path:
     """Write a realistic `.actid` log matching Master_MCU.ino section 3c."""
     rng = np.random.default_rng(scenario.seed)
-    plan = build_plan(scenario.mask, scenario.hold_ms)
-    if not plan:
-        raise ValueError(f"Invalid plan mask={scenario.mask}, hold_ms={scenario.hold_ms}")
-
+    sim = simulate_master_run(scenario, stop_after_s)
+    plan = sim["plan"]
+    mp = sim["master"]
     axis = scenario.axis
-    if axis == "C":
-        sv, unit = 2, "k"
-        phys0, phys_u = 0.55, 0.45
-        us0, us_u = 1525.0, 375.0
-        gui_params = {
-            "srv.clamp_closed_us": 1150.0,
-            "srv.clamp_open_us": 1900.0,
-            "gim.servo_wn_rads": 60.0,
-            "gim.lag_s": 0.010,
-        }
-    else:
-        sv, unit = (0 if axis == "X" else 1), "deg_nozzle"
-        phys0, phys_u = 0.0, scenario.amax_deg
-        us0, us_u = 1500.0, scenario.amax_deg * 2.0 * 10.0
-        gui_params = {
-            "srv.tvc_x_trim_us": 1500.0,
-            "srv.tvc_y_trim_us": 1500.0,
-            "srv.tvc_us_per_deg": 10.0,
-            "gim.servo_wn_rads": 60.0,
-            "gim.lag_s": 0.010,
-        }
-
     total_ms = plan_duration_ms(plan)
     kh_dict = {
-        "axis": axis, "sv": sv, "ch": 5 + sv, "unit": unit,
-        "phys0": phys0, "phys_per_u": phys_u, "us0": us0, "us_per_u": us_u,
+        "axis": axis, "sv": mp["sv"], "ch": 5 + mp["sv"], "unit": mp["unit"],
+        "phys0": mp["phys0"], "phys_per_u": mp["phys_u"], "us0": mp["us0"], "us_per_u": mp["us_u"],
         "us_lo": 900, "us_hi": 2100, "tvc_ratio": 2.0, "us_per_deg": 10.0,
         "pwm_hz": 339.0, "tick_us": scenario.tick_us,
         "mask": scenario.mask, "hold_ms": scenario.hold_ms,
         "nseg": len(plan), "total_ms": total_ms, "fw": 338,
         "t0_us": scenario.t0_us & 0xFFFFFFFF,
     }
-
     lines = [
         "# daidalos ACTID log 1",
         "# host_start 2026-06-01T12:00:00.000",
-        "# gui_params " + json.dumps(gui_params, separators=(",", ":")),
+        "# gui_params " + json.dumps(mp["gui_params"], separators=(",", ":")),
         f"10.000000 OK ACTID {axis} {scenario.mask} {scenario.hold_ms} {scenario.amax_deg:.2f} {len(plan)} {total_ms}",
-        f"10.000200 KH " + json.dumps(kh_dict, separators=(",", ":")),
+        "10.000200 KH " + json.dumps(kh_dict, separators=(",", ":")),
     ]
 
-    seg_starts_us: list[int] = []
-    acc_us = 0
-    for s in plan:
-        seg_starts_us.append(acc_us)
-        acc_us += int(s["dur_ms"]) * 1000
-    total_us = acc_us
-    if stop_after_s is not None:
-        total_us = min(total_us, int(stop_after_s * 1e6))
+    def u32(t_rel_us: int) -> int:
+        return (scenario.t0_us + int(t_rel_us)) & 0xFFFFFFFF
 
-    seq = 0
-    seg_i = 0
-    prev_led: str | None = None
-    prev_seg_emitted = -1
+    # Merge KS / KE in firmware order (same tick: KS before KE)
+    events: list[tuple[int, int, str, dict[str, Any]]] = []
+    for e in sim["ks"]:
+        events.append((e["t_cmd"], 0, "KS", e))
+    for e in sim["ke"]:
+        events.append((e["t_cmd"], 1, "KE", e))
+    events.sort(key=lambda x: (x[0], x[1]))
+
     host_t0 = 10.001
-
-    t_us = 0
-    while t_us < total_us:
-        while seg_i + 1 < len(plan) and t_us >= seg_starts_us[seg_i + 1]:
-            seg_i += 1
-        s = plan[seg_i]
-        dt_s = (t_us - seg_starts_us[seg_i]) * 1e-6
-        u_val = seg_u(s, dt_s)
-        led = seg_led(s, dt_s)
-
-        # PCA9685 pulse quantization matching firmware
-        us_raw = min(max(us0 + u_val * us_u, 900.0), 2100.0)
-        sc = 4096.0 * 339.0 * 1e-6
-        us_q = round(us_raw * sc) / sc
-        phys_val = phys0 + u_val * phys_u
-
-        t_cmd_u32 = (scenario.t0_us + t_us) & 0xFFFFFFFF
-        t_led_u32 = (scenario.t0_us + t_us + 100) & 0xFFFFFFFF  # +0.1 ms after cmd
-        t_nom_u32 = (scenario.t0_us + seg_starts_us[seg_i]) & 0xFFFFFFFF
-        host_t = host_t0 + t_us * 1e-6
-
-        if seg_i != prev_seg_emitted:
-            prev_seg_emitted = seg_i
-            if rng.random() >= scenario.drop_k_fraction or seg_i == 0:
+    seq = 0
+    for t_cmd, _, kind, e in events:
+        host_t = host_t0 + t_cmd * 1e-6
+        keep = rng.random() >= scenario.drop_k_fraction or seq <= 2
+        if kind == "KS":
+            sg = e["seg"]
+            if keep:
                 lines.append(
-                    f"{host_t:.6f} KS {seq} {t_nom_u32} {t_cmd_u32} {seg_i} {s['group']} "
-                    f"{s['type']} {s['u0']:.4f} {s['u1']:.4f} {s['f_hz']:.3f} {s['dur_ms']}"
+                    f"{host_t:.6f} KS {seq} {u32(e['t_nom'])} {u32(t_cmd)} {e['idx']} {sg['group']} "
+                    f"{sg['type']} {sg['u0']:.4f} {sg['u1']:.4f} {sg['f_hz']:.3f} {sg['dur_ms']}"
                 )
-            seq += 1
-
-        if led != prev_led:
-            prev_led = led
-            # Never drop the very first edge so sync is anchored cleanly; randomly drop others
-            if rng.random() >= scenario.drop_k_fraction or seq <= 2:
+        else:
+            if keep:
                 lines.append(
-                    f"{host_t + 0.0001:.6f} KE {seq} {t_led_u32} {t_cmd_u32} {led} "
-                    f"{u_val:.4f} {us_q:.1f} {phys_val:.4f}"
+                    f"{host_t + 0.0001:.6f} KE {seq} {u32(e['t_led'])} {u32(t_cmd)} {e['led']} "
+                    f"{e['u']:.4f} {e['us']:.1f} {e['phys']:.4f}"
                 )
-            seq += 1
+        seq += 1
 
-        t_us += scenario.tick_us
-
-    t_done_u32 = (scenario.t0_us + total_us) & 0xFFFFFFFF
-    lines.append(f"{host_t0 + total_us * 1e-6:.6f} KD {seq} {t_done_u32} {stop_reason}")
+    lines.append(f"{host_t0 + sim['t_end_us'] * 1e-6:.6f} KD {seq} {u32(sim['t_end_us'])} {stop_reason}")
 
     p = Path(out_path)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -275,34 +337,41 @@ def generate_synthetic_dataset(
     out_p.mkdir(parents=True, exist_ok=True)
     stem = f"synth_{scenario.axis.lower()}"
     actid_path = generate_synthetic_actid_log(out_p / f"{stem}.actid", scenario)
-    run: ActidRun = parse_actid_file(actid_path)
+    # Ground truth comes from the firmware replay, never from the analyser's own parser
+    truth = simulate_master_run(scenario)
+    phys0 = float(truth["master"]["phys0"])
+    t_end_s = truth["t_end_us"] * 1e-6
 
     # Simulate true actuator on fine 0.5 ms grid over full video span
     t_sim_start = -scenario.camera_lead_s - 0.1
-    t_sim_end = run.t_end_s + scenario.camera_trail_s + 0.1
+    t_sim_end = t_end_s + scenario.camera_trail_s + 0.1
     dt_sim = 0.0005
     t_grid = np.arange(t_sim_start, t_sim_end, dt_sim, dtype=np.float64)
-    cmd_grid = run.command_at(t_grid)["phys"] - run.phys0
-    y_phys_grid = simulate_nonlinear_actuator(t_grid, cmd_grid, scenario.true_params, phys0=run.phys0)
+    c_t = truth["cmd_t_us"] * 1e-6
+    k_cmd = np.searchsorted(c_t, t_grid, side="right") - 1
+    phys_true = np.where(k_cmd >= 0, truth["cmd_phys"][np.clip(k_cmd, 0, c_t.size - 1)], truth["park_phys"])
+    phys_true = np.where(t_grid >= t_end_s, truth["park_phys"], phys_true)
+    cmd_grid = phys_true - phys0
+    y_phys_grid = simulate_nonlinear_actuator(t_grid, cmd_grid, scenario.true_params, phys0=phys0)
 
     # Convert physical position to mechanical rotation angle of the moving target (radians)
     if scenario.axis == "C":
-        theta_grid_rad = np.radians((y_phys_grid - run.phys0) * scenario.clamp_deg_per_k)
+        theta_grid_rad = np.radians((y_phys_grid - phys0) * scenario.clamp_deg_per_k)
     else:
         theta_grid_rad = np.radians(y_phys_grid)
 
-    # Precompute LED color timeline on Master clock
-    edge_t = np.array([e.t_led_s for e in run.edges], dtype=np.float64)
-    edge_names = [e.led for e in run.edges]
+    # True LED colour timeline on the Master clock (dark outside the program)
+    edge_t = truth["led_t_us"] * 1e-6
+    edge_names = list(truth["led_c"])
 
     def _led_at(t_m: float) -> str:
-        if t_m < 0.0 or t_m > run.t_end_s or edge_t.size == 0:
+        if t_m < 0.0 or t_m > t_end_s or edge_t.size == 0:
             return "off"
         idx = int(np.searchsorted(edge_t, t_m, side="right") - 1)
         return edge_names[idx] if idx >= 0 else "off"
 
     # Frame timeline in Master time (top of frame, y=0)
-    total_vid_s = scenario.camera_lead_s + run.t_end_s + scenario.camera_trail_s
+    total_vid_s = scenario.camera_lead_s + t_end_s + scenario.camera_trail_s
     n_frames = int(math.ceil(total_vid_s * scenario.fps_true))
     t_top_master = -scenario.camera_lead_s + np.arange(n_frames, dtype=np.float64) / scenario.fps_true
 
