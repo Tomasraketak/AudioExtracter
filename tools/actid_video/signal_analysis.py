@@ -17,7 +17,7 @@ from typing import Any
 import numpy as np
 from scipy.signal import savgol_filter
 
-from .actid_parser import ActidRun, SegmentInstance
+from .actid_parser import ActidRun
 
 DG_CLAMP_RATE_DEFAULT = 12.84  # k/s from Ariadna_V2/common/guidance.h
 
@@ -557,12 +557,29 @@ def analyze_steps(sig: ConditionedSignal, run: ActidRun) -> tuple[list[StepMetri
     return steps, steps_by_amp, summary
 
 
-def analyze_ramps(sig: ConditionedSignal, run: ActidRun) -> tuple[list[RampMetric], dict[str, Any]]:
-    """Evaluate Group 2 constant-speed ramps: tracking lag, max tracked rate, velocity saturation."""
+def analyze_ramps(
+    sig: ConditionedSignal,
+    run: ActidRun,
+    step_summary: dict[str, Any] | None = None,
+) -> tuple[list[RampMetric], dict[str, Any]]:
+    """
+    Evaluate Group 2 constant-speed ramps: tracking lag, max tracked rate, velocity saturation.
+
+    The tracking lag is measured against the command scaled by the static gain and offset
+    from the steps (y_expected = phys0 + offset + K * (cmd - phys0)): against the raw command
+    a gain error K != 1 would show up as a lag growing along the ramp ((1 - K) * t).
+    """
     ramps: list[RampMetric] = []
     t = sig.t_s
     y = sig.y_raw
     ok = sig.valid
+    k_g = 1.0
+    k_off = 0.0
+    if step_summary:
+        g = step_summary.get("static_gain")
+        if g is not None and math.isfinite(float(g)) and 0.3 < abs(float(g)) < 3.0 and int(step_summary.get("n_steps") or 0) >= 3:
+            k_g = float(g)
+            k_off = float(step_summary.get("static_offset") or 0.0)
 
     for seg in run.segments:
         if seg.group != 2 or seg.type != "ramp":
@@ -598,7 +615,7 @@ def analyze_ramps(sig: ConditionedSignal, run: ActidRun) -> tuple[list[RampMetri
                         u0=seg.u0, u1=seg.u1, rate_u_s=rate_u,
                         rate_phys_cmd=rate_phys_cmd, rate_phys_meas=v_meas,
                         ratio=float(ratio), tracking_lag_ms=float("nan"),
-                        saturated=abs(ratio) < 0.85, direction=direction, valid=True,
+                        saturated=abs(ratio) < 0.85 * abs(k_g), direction=direction, valid=True,
                     )
                 )
             continue
@@ -610,11 +627,15 @@ def analyze_ramps(sig: ConditionedSignal, run: ActidRun) -> tuple[list[RampMetri
         sol, _, _, _ = np.linalg.lstsq(A, ym, rcond=None)
         v_meas = float(sol[0])
         ratio = v_meas / rate_phys_cmd if abs(rate_phys_cmd) > 1e-9 else 0.0
-        saturated = abs(ratio) < 0.85
+        saturated = abs(ratio) < 0.85 * abs(k_g)
 
-        # Constant-velocity tracking lag: y_cmd(t) = phys0 + rate_phys_cmd * (t - t_nom)
+        # Constant-velocity tracking lag against the gain/offset-corrected command:
+        # y_exp(t) = phys0 + offset + K * (phys_cmd(t) - phys0), phys_cmd(t) = phys(u0) + rate * (t - t_nom)
+        # (aid_seg_u() evaluates a ramp against its NOMINAL start; the 5 ms tick hold adds ~2.5 ms).
         y_cmd_m = phys0 + rate_phys_cmd * (tm - seg.t_nom_s)
-        lag_s = float(np.median((y_cmd_m - ym) / rate_phys_cmd)) if not saturated and abs(rate_phys_cmd) > 1e-9 else float("nan")
+        y_exp_m = run.phys0 + k_off + k_g * (y_cmd_m - run.phys0)
+        rate_eff = k_g * rate_phys_cmd
+        lag_s = float(np.median((y_exp_m - ym) / rate_eff)) if not saturated and abs(rate_eff) > 1e-9 else float("nan")
 
         ramps.append(
             RampMetric(
@@ -647,7 +668,9 @@ def analyze_ramps(sig: ConditionedSignal, run: ActidRun) -> tuple[list[RampMetri
         "n_ramps": len(valid_r),
         "median_tracking_lag_ms": float(np.median(lags)) if lags else None,
         "max_tracked_speed": max([abs(r.rate_phys_cmd) for r in tracked], default=None),
-        "velocity_saturation": float(np.median(sat_speeds)) if sat_speeds else (
+        # short saturated ramps (0 -> -1 in 10..100 ms) never reach top speed inside their
+        # window, so the saturation speed is taken from the fastest saturated ramps
+        "velocity_saturation": float(np.median(sorted(sat_speeds)[-3:])) if sat_speeds else (
             max(pos_speeds + neg_speeds, default=None)
         ),
         "max_speed_pos": max(pos_speeds, default=None),
@@ -847,7 +870,7 @@ def analyze_prbs(sig: ConditionedSignal, run: ActidRun) -> dict[str, Any]:
 def run_group_analyses(sig: ConditionedSignal, run: ActidRun) -> GroupAnalysisResult:
     """Run all per-group analyses (steps, ramps, sines, PRBS)."""
     steps, steps_by_amp, step_sum = analyze_steps(sig, run)
-    ramps, ramp_sum = analyze_ramps(sig, run)
+    ramps, ramp_sum = analyze_ramps(sig, run, step_sum)
     s_small, s_large, sine_sum = analyze_sines(sig, run)
     prbs_sum = analyze_prbs(sig, run)
     return GroupAnalysisResult(

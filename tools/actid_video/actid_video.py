@@ -24,8 +24,6 @@ from actid_video import __version__  # noqa: E402
 from actid_video.actid_parser import ActidRun, parse_actid_file  # noqa: E402
 from actid_video.led_sync import (  # noqa: E402
     ClockSyncResult,
-    LedRoi,
-    auto_detect_led_roi,
     probe_video,
     scan_video_led_and_callbacks,
     synchronize_clock_from_led_features,
@@ -63,6 +61,25 @@ def format_confusion_matrix_text(cm: np.ndarray) -> str:
             continue
         row = " ".join(f"{int(cm[i, j]):5d}" for j in range(len(LED_NAMES)))
         lines.append(f"{name[:9]:9s} | {row}")
+    return "\n".join(lines)
+
+
+def format_recommendations_text(model: ModelIdentificationResult) -> str:
+    """Short Czech summary of the values to copy into Ariadna V2 and LandSim_Light."""
+    lines = ["Doporučení pro Ariadnu V2:"]
+    for key, v in model.ariadna_recommendations.items():
+        if not isinstance(v, dict) or "recommended" not in v:
+            continue
+        cur = v.get("current", v.get("firmware_default", "—"))
+        if v.get("measurable_from_video") is False:
+            lines.append(f"  {key:22s} z videa nelze (ponechat {cur} {v.get('unit', '')})")
+        else:
+            lines.append(f"  {key:22s} {v['recommended']} {v.get('unit', '')} (nyní {cur})")
+    cfg = model.landsim_recommendations.get("config_fields", {})
+    if cfg:
+        lines.append("LandSim_Light tvc_sim.py: " + ", ".join(f"{k}={v}" for k, v in cfg.items()))
+    if "error" in (model.equivalent_models or {}):
+        lines.append(f"  (fit modelů firmwaru/LandSim selhal: {model.equivalent_models['error']})")
     return "\n".join(lines)
 
 
@@ -283,6 +300,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Vybraný model: {model.selected_name} (val RMSE = {model.models[model.selected_name].val_rmse:.4f}, R² = {model.models[model.selected_name].full_r2:.4f})")
     print(f"  tau = {bp.tau_s * 1e3:.2f} ms | wn = {bp.wn_rads:.1f} rad/s | zeta = {bp.zeta:.3f}")
     print(f"  Vmax = {bp.vmax:.2f} | Amax = {bp.amax:.1f} | backlash = {bp.backlash:.4f} | gain = {bp.gain:.4f}")
+    print()
+    print(format_recommendations_text(model))
     print(f"\nVýstupy uloženy do: {out_dir}")
     print(f"  JSON : {outputs['json']}")
     print(f"  CSV  : {outputs['csv']}")

@@ -40,8 +40,34 @@ Než naměřeným číslům uvěříte, v konzoli nebo v 1. kapitole HTML zpráv
 #### Výstupy (uložené do složky vedle videa nebo `--out`)
 
 - `actid_<osa>_report.html` — přehledná česká zpráva s grafy: rezidua hodin a matice záměn LED, příkaz vs. skutečnost po skupinách, metriky skoků podle amplitudy, rampy a saturace rychlosti, Bodeho graf (malý vs. velký sinus), porovnání modelů a doporučené parametry.
-- `actid_<osa>_result.json` — všechny parametry s nejistotami (bootstrap přes úseky) a jednotkami (`deg_nozzle`, `deg_servo`, `k`), blok **`ariadna_recommendations`** (`gim.servo_wn_rads`, `gim.lag_s`, `srv.tvc_us_per_deg`, `srv.tvc_*_trim_us`, `srv.clamp_*_us`, srovnání s `DG_CLAMP_RATE = 12,84 k/s`) a blok **`landsim_recommendations`** mapovaný přímo na pole `tvc_sim.py` v `LandSim_Light`.
+- `actid_<osa>_result.json` — všechny parametry s nejistotami (bootstrap přes úseky) a jednotkami (`deg_nozzle`, `deg_servo`, `k`), blok **`equivalent_models`**, blok **`ariadna_recommendations`** (`gim.servo_wn_rads`, `gim.lag_s`, `srv.tvc_us_per_deg`, srovnání s `DG_CLAMP_RATE = 12,84 k/s`) a blok **`landsim_recommendations`** mapovaný přímo na pole `tvc_sim.py` v `LandSim_Light`.
 - `actid_<osa>_timeseries.csv` — časové řady v čase Masteru (`t_master_s`, snímek, příkaz `u`/`phys`/`us`, barvy LED, změřený úhel, rychlost, zrychlení, výstup modelu, reziduum).
+
+#### Jak se počítají doporučené hodnoty
+
+Fyzikální model (zpoždění + 2. řád + Vmax + Amax + vůle) popisuje mechanismus. Firmware i
+LandSim ale počítají s jednoduššími modely, a proto se pro ně fituje přímo jejich model:
+
+- `gim.servo_wn_rads`, `gim.lag_s` — model trysky v `guidance.cpp` (jen pro `gim.comp`):
+  2. řád s pevným ζ = `DG_TWD_ZETA_M` = 0,7, krok 200 Hz. Fituje se na lineární část
+  změřeného modelu (malé signály), takže saturace velkých skoků ωn nesnižuje.
+  `gim.lag_s` je jen část od zápisu Masteru po pohyb trysky; přičtěte zpoždění IMU/odhadu
+  (parametr srovnává model se zpožděným měřením). Firmware ho zaokrouhlí na 5 ms takty.
+- LandSim `servo_speed`, `servo_accel`, `ctrl_lag` — fit modelu serva z `tvc_sim.py`
+  (omezení rychlosti s brzděním √(2·accel·|e|)), ve stupních hřídele serva; `ctrl_lag` je
+  opět jen část aktuátoru. `servo_max = DG_SERVO_MAX_DEG` a `servo_quant = DG_SERVO_QUANT`
+  (0,15°, zaokrouhlení povelu v navedení) jsou konstanty firmwaru a video je nemění.
+- Klapka: `DG_CLAMP_RATE` = Vmax fyzikálního modelu; LandSim `throttle_speed`,
+  `throttle_accel` z fitu modelu klapky z `tvc_sim.py` (LandSim klapku nezpožďuje, mrtvý čas
+  je uveden zvlášť).
+- `srv.tvc_*_trim_us` a `srv.clamp_*_us` se z videa změřit nedají: nula úhlu je poloha při
+  povelu u = 0 a podíl tahu k se z úhlu klapky bez statického zážehu neurčí. Výstup je
+  jen vypíše (`measurable_from_video: false`).
+
+Časování příkazu odpovídá firmwaru: 5 ms takty Masteru nejsou zarovnané s `t0_us` a po
+přetížení smyčky se přefázují, proto se zero-order hold kotví na každý takt známý z řádků
+`KS`/`KE`. Před prvním taktem a po `KD` je osa zaparkovaná (`servos_park()`: TVC v trimu,
+klapka otevřená).
 
 #### Automatické ověření bez skutečného videa (CI)
 
@@ -50,4 +76,4 @@ make actidvideo
 # nebo přímo:
 pytest tests/test_actid_video.py -v
 ```
-Test vygeneruje syntetické video se známými parametry aktuátoru, rolling shutterem, rozmazáním, šumem, driftem hodin +0,1 %, nesouladem FPS kontejneru (25p/100p), přetečením `micros()` a ztracenými USB řádky, a ověří nalezení parametrů v toleranci (`τ ±1 ms`, `Vmax ±5 %`, `ωn ±10 %`, statické zesílení `±1 %`).
+Test vygeneruje syntetické video se známými parametry aktuátoru, rolling shutterem, rozmazáním, šumem, driftem hodin +0,1 %, nesouladem FPS kontejneru (25p/100p), přetečením `micros()`, ztracenými USB řádky a takty Masteru tak, jak je dělá firmware (fáze vůči `t0_us`, přefázování po přetížení smyčky, zpoždění zápisu do PCA), a ověří nalezení parametrů v toleranci (`τ ±1 ms`, `Vmax ±5 %`, `ωn ±10 %`, statické zesílení `±1 %`) i doporučení pro firmware a LandSim.
